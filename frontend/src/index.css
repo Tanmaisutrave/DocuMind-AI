@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-ivory: #F7F5EC;
+  --color-forest: #164E3D;
+  --color-forest-hover: #113D30;
+  --color-sage: #DCE9D9;
+  --color-ink: #26352E;
+  --color-accent: #C99B62;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Instrument Serif", Georgia, serif;
+}
+
+:root {
+  --bg-canvas: #F7F5EC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-muted: #F0EDE0;
+  --bg-sidebar: #164E3D;
+  --bg-sage: #DCE9D9;
+  --text-primary: #26352E;
+  --text-secondary: #586B61;
+  --border-subtle: #E4E0CF;
+  --accent-primary: #164E3D;
+  --accent-warm: #C99B62;
+  --shadow-card: 0 4px 20px -4px rgba(22, 78, 61, 0.06), 0 1px 3px rgba(38, 53, 46, 0.04);
+}
+
+html.dark {
+  --bg-canvas: #0F1A15;
+  --bg-surface: #16261F;
+  --bg-surface-muted: #1D3027;
+  --bg-sidebar: #0B261E;
+  --bg-sage: #223B30;
+  --text-primary: #F4F1E6;
+  --text-secondary: #AFC1B8;
+  --border-subtle: #284236;
+  --accent-primary: #2B8A6D;
+  --accent-warm: #D5A86E;
+  --shadow-card: 0 6px 24px -4px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+}
+
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+.sage-card {
+  background-color: var(--bg-sage);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Accessible focus outlines */
+:focus-visible {
+  outline: 2px solid var(--accent-warm);
+  outline-offset: 2px;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(22, 78, 61, 0.22);
+  border-radius: 9999px;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(220, 233, 217, 0.22);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
