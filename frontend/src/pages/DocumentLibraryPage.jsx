@@ -1,31 +1,65 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Filter, LayoutGrid, List, Plus, UploadCloud } from "lucide-react";
+import {
+  AlertCircle,
+  Filter,
+  LayoutGrid,
+  List,
+  Plus,
+  RefreshCw,
+  UploadCloud,
+} from "lucide-react";
 import DashboardLayout from "../components/DashboardLayout";
 import DocumentCard from "../components/DocumentCard";
 import UploadZone from "../components/UploadZone";
 import EmptyState from "../components/EmptyState";
+import LoadingIndicator from "../components/LoadingIndicator";
 import ConfirmationModal from "../components/ConfirmationModal";
-import { DEMO_COLLECTIONS, DEMO_DOCUMENTS } from "../data/demoData";
+import { documentsApi } from "../api/endpoints";
+import { mapApiDocumentToUi } from "../utils/documentMapper";
 
 export default function DocumentLibraryPage() {
   const [searchParams] = useSearchParams();
-  const [documents, setDocuments] = useState(DEMO_DOCUMENTS);
+  const [documents, setDocuments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState("");
   const [searchQuery, setSearchQuery] = useState(searchParams.get("q") || "");
-  const [selectedCollection, setSelectedCollection] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
   const [sortBy, setSortBy] = useState("recent");
   const [viewMode, setViewMode] = useState("grid");
-  const [showUpload, setShowUpload] = useState(false);
+  const [showUpload, setShowUpload] = useState(true);
   const [docToDelete, setDocToDelete] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const fetchDocuments = useCallback(async () => {
+    setLoading(true);
+    setApiError("");
+    try {
+      const { data } = await documentsApi.list();
+      const mapped = (data.items || []).map((item) => mapApiDocumentToUi(item));
+      setDocuments(mapped);
+    } catch (err) {
+      setApiError(
+        err?.message ||
+          "Unable to load documents. Verify the FastAPI server and MySQL database are running."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchDocuments();
+  }, [fetchDocuments]);
 
   const filteredDocuments = useMemo(() => {
     const filtered = documents.filter((doc) => {
-      const matchesCollection =
-        selectedCollection === "all" || doc.collectionId === selectedCollection;
+      const matchesStatus =
+        statusFilter === "all" || doc.rawStatus === statusFilter;
       const matchesQuery =
         doc.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
         doc.description.toLowerCase().includes(searchQuery.toLowerCase());
-      return matchesCollection && matchesQuery;
+      return matchesStatus && matchesQuery;
     });
 
     if (sortBy === "pages") {
@@ -35,41 +69,75 @@ export default function DocumentLibraryPage() {
       return [...filtered].sort((a, b) => a.title.localeCompare(b.title));
     }
     return filtered;
-  }, [documents, searchQuery, selectedCollection, sortBy]);
+  }, [documents, searchQuery, statusFilter, sortBy]);
 
-  const handleConfirmDelete = () => {
+  const handleUploadSuccess = (createdDoc) => {
+    setDocuments((prev) => [createdDoc, ...prev]);
+    setApiError("");
+  };
+
+  const handleConfirmDelete = async () => {
     if (!docToDelete) return;
-    setDocuments((prev) => prev.filter((item) => item.id !== docToDelete.id));
-    setDocToDelete(null);
+    setDeleting(true);
+    try {
+      await documentsApi.remove(docToDelete.id);
+      setDocuments((prev) => prev.filter((item) => item.id !== docToDelete.id));
+      setDocToDelete(null);
+    } catch (err) {
+      setApiError(err?.message || "Failed to delete document.");
+      setDocToDelete(null);
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
     <DashboardLayout
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
-      searchPlaceholder="Search documents..."
+      searchPlaceholder="Search uploaded PDFs..."
     >
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
           <h1 className="font-editorial text-3xl sm:text-4xl">My Documents</h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Manage, search, and explore your uploaded PDF documents.
+            Upload PDF documents, extract page text with PyPDF, and manage your library.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowUpload((prev) => !prev)}
-          className="inline-flex items-center gap-2 self-start rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#113D30]"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          {showUpload ? "Hide Upload" : "Upload PDF"}
-        </button>
+        <div className="flex items-center gap-2.5 self-start">
+          <button
+            type="button"
+            onClick={fetchDocuments}
+            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-muted)]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowUpload((prev) => !prev)}
+            className="inline-flex items-center gap-2 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#113D30]"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            {showUpload ? "Hide Upload" : "Upload PDF"}
+          </button>
+        </div>
       </div>
 
       {showUpload && (
         <div className="mt-5">
-          <UploadZone compact />
+          <UploadZone compact onUploadSuccess={handleUploadSuccess} />
+        </div>
+      )}
+
+      {apiError && (
+        <div
+          role="alert"
+          className="mt-5 flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{apiError}</span>
         </div>
       )}
 
@@ -78,33 +146,25 @@ export default function DocumentLibraryPage() {
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
             <Filter className="h-3.5 w-3.5" aria-hidden="true" />
-            Filter:
+            Status:
           </span>
 
-          <button
-            type="button"
-            onClick={() => setSelectedCollection("all")}
-            className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-              selectedCollection === "all"
-                ? "bg-[#164E3D] text-white"
-                : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            All ({documents.length})
-          </button>
-
-          {DEMO_COLLECTIONS.map((col) => (
+          {[
+            { id: "all", label: `All (${documents.length})` },
+            { id: "processed", label: "Processed" },
+            { id: "failed", label: "Failed" },
+          ].map((item) => (
             <button
-              key={col.id}
+              key={item.id}
               type="button"
-              onClick={() => setSelectedCollection(col.id)}
+              onClick={() => setStatusFilter(item.id)}
               className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                selectedCollection === col.id
+                statusFilter === item.id
                   ? "bg-[#164E3D] text-white"
                   : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {col.name}
+              {item.label}
             </button>
           ))}
         </div>
@@ -158,7 +218,9 @@ export default function DocumentLibraryPage() {
 
       {/* Document Grid / List */}
       <div className="mt-6">
-        {filteredDocuments.length > 0 ? (
+        {loading ? (
+          <LoadingIndicator label="Loading documents from database..." variant="page" />
+        ) : filteredDocuments.length > 0 ? (
           viewMode === "grid" ? (
             <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
               {filteredDocuments.map((doc) => (
@@ -185,12 +247,22 @@ export default function DocumentLibraryPage() {
         ) : (
           <EmptyState
             icon={UploadCloud}
-            title="No matching documents found"
-            description="Try clearing your search filter or upload a new PDF document."
-            actionLabel="Reset Filters"
+            title={
+              searchQuery || statusFilter !== "all"
+                ? "No matching documents found"
+                : "No PDFs uploaded yet"
+            }
+            description={
+              searchQuery || statusFilter !== "all"
+                ? "Try clearing your search or status filter."
+                : "Drop a PDF into the upload card above to extract pages and store it in your library."
+            }
+            actionLabel={
+              searchQuery || statusFilter !== "all" ? "Reset Filters" : undefined
+            }
             onAction={() => {
               setSearchQuery("");
-              setSelectedCollection("all");
+              setStatusFilter("all");
             }}
           />
         )}
@@ -200,10 +272,10 @@ export default function DocumentLibraryPage() {
         open={Boolean(docToDelete)}
         destructive
         title="Delete Document"
-        message={`Remove "${docToDelete?.title}" from this preview list? In production this also deletes stored PDFs and FAISS vectors.`}
-        confirmLabel="Delete"
+        message={`Permanently delete "${docToDelete?.title}" from the database and remove its stored PDF file?`}
+        confirmLabel={deleting ? "Deleting..." : "Delete"}
         onConfirm={handleConfirmDelete}
-        onCancel={() => setDocToDelete(null)}
+        onCancel={() => !deleting && setDocToDelete(null)}
       />
     </DashboardLayout>
   );

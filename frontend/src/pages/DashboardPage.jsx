@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowRight,
@@ -12,25 +12,41 @@ import StatsCard from "../components/StatsCard";
 import DocumentCard from "../components/DocumentCard";
 import UploadZone from "../components/UploadZone";
 import { BotanicalLeaves } from "../components/BotanicalIllustration";
+import { documentsApi } from "../api/endpoints";
+import { mapApiDocumentToUi } from "../utils/documentMapper";
 import {
   DEMO_CONVERSATIONS,
   DEMO_DOCUMENTS,
-  DEMO_STATS,
   DEMO_USER,
 } from "../data/demoData";
 
-const STAT_ICONS = {
-  documents: FileText,
-  pages: BookOpen,
-  questions: MessageSquare,
-};
-
 export default function DashboardPage() {
   const [searchQuery, setSearchQuery] = useState("");
+  const [liveDocs, setLiveDocs] = useState(null);
+  const [backendConnected, setBackendConnected] = useState(false);
 
-  const filteredDocs = DEMO_DOCUMENTS.filter((doc) =>
+  const loadDocuments = useCallback(async () => {
+    try {
+      const { data } = await documentsApi.list({ limit: 20 });
+      const mapped = (data.items || []).map((item) => mapApiDocumentToUi(item));
+      setLiveDocs(mapped);
+      setBackendConnected(true);
+    } catch {
+      setLiveDocs(null);
+      setBackendConnected(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDocuments();
+  }, [loadDocuments]);
+
+  const activeDocs = liveDocs ?? DEMO_DOCUMENTS;
+  const filteredDocs = activeDocs.filter((doc) =>
     doc.title.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const totalPages = activeDocs.reduce((acc, doc) => acc + (doc.pages || 0), 0);
 
   return (
     <DashboardLayout
@@ -57,12 +73,19 @@ export default function DashboardPage() {
         </div>
       </section>
 
-      {/* Clear distinction between Demo UI and Live Backend */}
+      {/* Connection Status Banner */}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#C99B62]/35 bg-[#C99B62]/10 px-4 py-2 text-xs text-[var(--text-secondary)]">
-        <span>
-          <strong className="text-[var(--text-primary)]">Demo UI Preview:</strong>{" "}
-          Showing sample documents and metrics until backend PDF &amp; RAG routes are connected.
-        </span>
+        {backendConnected ? (
+          <span>
+            <strong className="text-[#164E3D] dark:text-[#DCE9D9]">Live Document Store Connected:</strong>{" "}
+            Showing real uploaded PDFs from MySQL. Conversations remain demo preview until RAG chat is wired.
+          </span>
+        ) : (
+          <span>
+            <strong className="text-[var(--text-primary)]">Demo UI Preview:</strong>{" "}
+            Backend database is not reachable yet; displaying sample documents.
+          </span>
+        )}
         <Link
           to="/settings"
           className="font-semibold text-[#164E3D] hover:underline dark:text-[#DCE9D9]"
@@ -73,17 +96,30 @@ export default function DashboardPage() {
 
       {/* Document Statistics */}
       <section className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {DEMO_STATS.map((stat, index) => (
-          <StatsCard
-            key={stat.id}
-            icon={STAT_ICONS[stat.id]}
-            label={stat.label}
-            value={stat.value}
-            subtitle={stat.subtitle}
-            trend={stat.trend}
-            delay={index * 0.06}
-          />
-        ))}
+        <StatsCard
+          icon={FileText}
+          label="Documents"
+          value={String(activeDocs.length)}
+          subtitle={backendConnected ? "Stored in MySQL + local storage" : "Sample preview count"}
+          trend={backendConnected ? "Live DB" : "Preview"}
+          delay={0}
+        />
+        <StatsCard
+          icon={BookOpen}
+          label="Pages Extracted"
+          value={totalPages.toLocaleString()}
+          subtitle="Parsed via PyPDF with page numbers"
+          trend="Page-indexed"
+          delay={0.06}
+        />
+        <StatsCard
+          icon={MessageSquare}
+          label="Recent Chats"
+          value={String(DEMO_CONVERSATIONS.length)}
+          subtitle="Demo preview conversations"
+          trend="Preview"
+          delay={0.12}
+        />
       </section>
 
       {/* Main Grid: Recent Documents + Quick Upload + Recent Chats */}
@@ -103,12 +139,14 @@ export default function DashboardPage() {
             </div>
 
             <div className="space-y-3">
-              {filteredDocs.slice(0, 3).map((doc) => (
+              {filteredDocs.slice(0, 4).map((doc) => (
                 <DocumentCard key={doc.id} document={doc} variant="compact" />
               ))}
               {filteredDocs.length === 0 && (
                 <p className="py-6 text-center text-sm text-[var(--text-secondary)]">
-                  No documents match &ldquo;{searchQuery}&rdquo;.
+                  {activeDocs.length === 0
+                    ? "No PDFs uploaded yet. Use the upload card to add your first document."
+                    : `No documents match "${searchQuery}".`}
                 </p>
               )}
             </div>
@@ -158,7 +196,11 @@ export default function DashboardPage() {
         <div className="lg:col-span-4">
           <UploadZone
             title="Upload Your PDF"
-            subtitle="Start asking questions about your documents."
+            subtitle="Extract text, preserve page numbers, and store metadata in MySQL."
+            onUploadSuccess={(createdDoc) => {
+              setBackendConnected(true);
+              setLiveDocs((prev) => [createdDoc, ...(prev || [])]);
+            }}
           />
         </div>
       </section>

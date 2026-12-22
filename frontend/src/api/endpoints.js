@@ -1,10 +1,7 @@
 import apiClient from "./client";
 
-/**
- * Dedicated API integration layer.
- * Backend endpoints for auth, documents, RAG chat, summaries, and collections
- * will connect here in subsequent phases without mixing UI or demo state.
- */
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api/v1";
 
 export const healthApi = {
   check: (probeDb = false) =>
@@ -21,12 +18,16 @@ export const authApi = {
 export const documentsApi = {
   list: (params) => apiClient.get("/documents", { params }),
   get: (documentId) => apiClient.get(`/documents/${documentId}`),
-  upload: (formData, onUploadProgress) =>
-    apiClient.post("/documents/upload", formData, {
+  upload: (file, onUploadProgress) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    return apiClient.post("/documents/upload", formData, {
       headers: { "Content-Type": "multipart/form-data" },
       onUploadProgress,
-    }),
+    });
+  },
   remove: (documentId) => apiClient.delete(`/documents/${documentId}`),
+  fileUrl: (documentId) => `${API_BASE_URL}/documents/${documentId}/file`,
 };
 
 export const chatApi = {

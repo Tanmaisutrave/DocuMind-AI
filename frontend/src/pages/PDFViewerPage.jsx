@@ -1,20 +1,81 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { MessageSquareText, Sparkles } from "lucide-react";
 import DashboardLayout from "../components/DashboardLayout";
 import PDFViewer from "../components/PDFViewer";
+import LoadingIndicator from "../components/LoadingIndicator";
+import { documentsApi } from "../api/endpoints";
+import { mapApiDocumentToUi } from "../utils/documentMapper";
 import { DEMO_DOCUMENTS } from "../data/demoData";
 
 export default function PDFViewerPage() {
   const [searchParams] = useSearchParams();
-  const initialId = searchParams.get("doc") || DEMO_DOCUMENTS[0].id;
-  const [selectedId, setSelectedId] = useState(initialId);
+  const initialId = searchParams.get("doc") || "";
+  const [docs, setDocs] = useState(DEMO_DOCUMENTS);
+  const [selectedId, setSelectedId] = useState(initialId || DEMO_DOCUMENTS[0].id);
+  const [liveDocDetail, setLiveDocDetail] = useState(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
 
-  const selectedDoc = useMemo(
-    () => DEMO_DOCUMENTS.find((d) => d.id === selectedId) || DEMO_DOCUMENTS[0],
-    [selectedId]
-  );
+  useEffect(() => {
+    let active = true;
+    documentsApi
+      .list()
+      .then(({ data }) => {
+        if (!active) return;
+        const items = (data.items || []).map((item) => mapApiDocumentToUi(item));
+        if (items.length > 0) {
+          setDocs(items);
+          setSelectedId((prev) =>
+            initialId && items.some((d) => d.id === initialId)
+              ? initialId
+              : prev && items.some((d) => d.id === prev)
+              ? prev
+              : items[0].id
+          );
+        }
+      })
+      .catch(() => {
+        // Keep demo documents when backend is offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialId]);
+
+  useEffect(() => {
+    const isDemo = DEMO_DOCUMENTS.some((d) => d.id === selectedId);
+    if (!selectedId || isDemo) {
+      setLiveDocDetail(null);
+      return;
+    }
+
+    let active = true;
+    setLoadingDetail(true);
+    documentsApi
+      .get(selectedId)
+      .then(({ data }) => {
+        if (!active) return;
+        setLiveDocDetail(mapApiDocumentToUi(data.document, data.pages));
+      })
+      .catch(() => {
+        if (active) setLiveDocDetail(null);
+      })
+      .finally(() => {
+        if (active) setLoadingDetail(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedId]);
+
+  const selectedDoc = useMemo(() => {
+    if (liveDocDetail && liveDocDetail.id === selectedId) {
+      return liveDocDetail;
+    }
+    return docs.find((d) => d.id === selectedId) || docs[0];
+  }, [docs, liveDocDetail, selectedId]);
 
   return (
     <DashboardLayout fullBleed>
@@ -30,7 +91,7 @@ export default function PDFViewerPage() {
             }}
             className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] focus:border-[#164E3D] focus:outline-none"
           >
-            {DEMO_DOCUMENTS.map((doc) => (
+            {docs.map((doc) => (
               <option key={doc.id} value={doc.id}>
                 {doc.title} ({doc.pages} pages)
               </option>
@@ -57,11 +118,15 @@ export default function PDFViewerPage() {
       </div>
 
       <div className="h-[calc(100vh-11.5rem)] min-h-[480px]">
-        <PDFViewer
-          document={selectedDoc}
-          currentPage={currentPage}
-          onPageChange={setCurrentPage}
-        />
+        {loadingDetail ? (
+          <LoadingIndicator label="Loading extracted PDF pages..." variant="page" />
+        ) : (
+          <PDFViewer
+            document={selectedDoc}
+            currentPage={currentPage}
+            onPageChange={setCurrentPage}
+          />
+        )}
       </div>
     </DashboardLayout>
   );

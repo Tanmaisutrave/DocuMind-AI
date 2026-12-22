@@ -1,11 +1,14 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+from pathlib import Path
 import secrets
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -40,6 +43,22 @@ class Settings(BaseSettings):
 
     # CORS / Frontend origin
     FRONTEND_URL: str = "http://localhost:5173"
+
+    # File upload & local storage (never stored in system temp directories)
+    UPLOAD_DIR: str = "storage/uploads"
+    MAX_UPLOAD_SIZE_MB: int = Field(default=25, ge=1, le=200)
+
+    @property
+    def upload_root_path(self) -> Path:
+        """Resolve a persistent upload root path anchored inside the backend directory."""
+        candidate = Path(self.UPLOAD_DIR)
+        resolved = candidate.resolve() if candidate.is_absolute() else (BACKEND_ROOT / candidate).resolve()
+        return resolved
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        """Maximum allowed upload size in bytes."""
+        return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     @field_validator("GEMINI_CHAT_MODEL", "GEMINI_EMBEDDING_MODEL")
     @classmethod

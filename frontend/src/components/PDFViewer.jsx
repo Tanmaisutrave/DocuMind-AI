@@ -9,6 +9,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import EmptyState from "./EmptyState";
+import { documentsApi } from "../api/endpoints";
 
 export default function PDFViewer({
   document,
@@ -178,7 +179,7 @@ export default function PDFViewer({
 
             <div className="rounded-xl bg-gradient-to-br from-[#DCE9D9]/65 to-[#F7F5EC] p-5 dark:from-[#223B30] dark:to-[#16261F]">
               <p className="text-xs font-semibold uppercase tracking-wider text-[#164E3D] dark:text-[#C99B62]">
-                Document Preview
+                {document.isLive ? "Extracted Page Content" : "Document Preview"}
               </p>
               <h3 className="font-editorial mt-1 text-2xl font-normal tracking-tight sm:text-3xl">
                 {activePageObj.heading}
@@ -186,7 +187,7 @@ export default function PDFViewer({
             </div>
 
             <div className="mt-6 space-y-4 text-sm leading-relaxed">
-              <p>{activePageObj.body}</p>
+              <p className="whitespace-pre-line">{activePageObj.body}</p>
 
               {highlightedSnippet && (
                 <div className="rounded-xl border-l-4 border-[#C99B62] bg-[#DCE9D9]/45 px-4 py-3 text-xs leading-relaxed dark:bg-[#223B30]/75">
@@ -197,9 +198,22 @@ export default function PDFViewer({
                 </div>
               )}
 
-              <p className="text-xs text-[#586B61] dark:text-[#AFC1B8]">
-                Note: Live binary PDF rendering connects when the backend file-streaming endpoint is integrated.
-              </p>
+              {document.isLive ? (
+                <div className="pt-2">
+                  <a
+                    href={documentsApi.fileUrl(document.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#164E3D] hover:underline dark:text-[#DCE9D9]"
+                  >
+                    Open Original PDF File ↗
+                  </a>
+                </div>
+              ) : (
+                <p className="text-xs text-[#586B61] dark:text-[#AFC1B8]">
+                  Demo preview document. Upload a real PDF to inspect extracted pages and original file streaming.
+                </p>
+              )}
             </div>
           </div>
         </div>
