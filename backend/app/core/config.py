@@ -1,0 +1,87 @@
+"""Application configuration loaded from environment variables."""
+
+from functools import lru_cache
+import secrets
+from typing import Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Centralized configuration for the DocuMind AI backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # Application metadata
+    APP_NAME: str = "DocuMind AI"
+    APP_VERSION: str = "0.1.0"
+    ENVIRONMENT: Literal["development", "staging", "production"] = "development"
+    DEBUG: bool = True
+    API_V1_PREFIX: str = "/api/v1"
+
+    # Google Gemini configuration (verified supported model identifiers)
+    GEMINI_API_KEY: str = ""
+    GEMINI_CHAT_MODEL: str = "gemini-3.6-flash"
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+
+    # MySQL database connection string
+    DATABASE_URL: str = ""
+
+    # JWT & security configuration
+    SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
+    ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=60, ge=1, le=10080)
+
+    # CORS / Frontend origin
+    FRONTEND_URL: str = "http://localhost:5173"
+
+    @field_validator("GEMINI_CHAT_MODEL", "GEMINI_EMBEDDING_MODEL")
+    @classmethod
+    def validate_non_empty_model_name(cls, value: str) -> str:
+        """Ensure model names are non-empty strings."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Gemini model identifier must not be empty.")
+        return cleaned
+
+    @field_validator("FRONTEND_URL")
+    @classmethod
+    def normalize_frontend_url(cls, value: str) -> str:
+        """Strip trailing slashes from configured frontend origin."""
+        return value.strip().rstrip("/")
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Return deduplicated allowed CORS origins."""
+        origins = [self.FRONTEND_URL] if self.FRONTEND_URL else []
+        if self.ENVIRONMENT == "development":
+            for local_origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+                if local_origin not in origins:
+                    origins.append(local_origin)
+        return origins
+
+    @property
+    def is_database_configured(self) -> bool:
+        """Check whether a non-empty DATABASE_URL has been supplied."""
+        return bool(self.DATABASE_URL and self.DATABASE_URL.strip())
+
+    @property
+    def is_gemini_configured(self) -> bool:
+        """Check whether a non-placeholder GEMINI_API_KEY has been supplied."""
+        key = self.GEMINI_API_KEY.strip()
+        return bool(key and key != "your_gemini_api_key_here")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()
+
+
+settings = get_settings()
