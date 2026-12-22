@@ -1,11 +1,18 @@
 import { useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, FileUp, UploadCloud, X } from "lucide-react";
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  FileUp,
+  X,
+} from "lucide-react";
+import { BotanicalLeaves } from "./BotanicalIllustration";
 
 export default function UploadZone({
   onFilesSelected,
   compact = false,
   title = "Upload Your PDF",
-  subtitle = "Drag & drop a PDF file here, or browse from your device.",
+  subtitle = "Start asking questions about your documents.",
 }) {
   const inputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -29,9 +36,7 @@ export default function UploadZone({
 
     if (validPdfs.length > 0) {
       setSelectedFiles(validPdfs);
-      if (onFilesSelected) {
-        onFilesSelected(validPdfs);
-      }
+      onFilesSelected?.(validPdfs);
     }
   };
 
@@ -53,12 +58,14 @@ export default function UploadZone({
       }}
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
-      className={`rounded-2xl border-2 border-dashed transition-all ${
+      className={`sage-card relative overflow-hidden rounded-2xl transition-all ${
         isDragging
-          ? "border-[#164E3D] bg-[var(--bg-sage)]/70"
-          : "border-[#164E3D]/25 bg-[var(--bg-sage)]/45 hover:border-[#164E3D]/50"
-      } ${compact ? "p-5" : "p-7"}`}
+          ? "ring-2 ring-[#164E3D]"
+          : "hover:border-[#164E3D]/35"
+      } ${compact ? "p-5" : "p-6"}`}
     >
+      <BotanicalLeaves className="pointer-events-none absolute -right-3 -bottom-3 h-28 w-36 text-[#164E3D] dark:text-[#DCE9D9]" />
+
       <input
         ref={inputRef}
         type="file"
@@ -69,24 +76,33 @@ export default function UploadZone({
         aria-label="Select PDF documents to upload"
       />
 
-      <div className="flex flex-col items-start gap-4">
-        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#164E3D] text-white shadow-sm">
-          <UploadCloud className="h-6 w-6" aria-hidden="true" />
-        </div>
-
+      <div className="relative z-10 flex flex-col justify-between gap-5">
         <div>
-          <h3 className="text-lg font-bold text-[var(--text-primary)]">{title}</h3>
+          <h3 className="text-xl font-bold text-[var(--text-primary)]">{title}</h3>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">{subtitle}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => inputRef.current?.click()}
-          className="inline-flex items-center gap-2 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#113D30]"
-        >
-          <FileUp className="h-4 w-4" aria-hidden="true" />
-          Upload PDF
-        </button>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => inputRef.current?.click()}
+            className="inline-flex items-center gap-2 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#113D30]"
+          >
+            Upload PDF
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          {!compact && (
+            <div className="flex h-16 w-14 flex-col items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-xs">
+              <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#164E3D] text-white">
+                <FileUp className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <span className="mt-1 text-[9px] font-bold tracking-wider text-[var(--text-secondary)] uppercase">
+                PDF
+              </span>
+            </div>
+          )}
+        </div>
 
         {error && (
           <div
@@ -127,8 +143,8 @@ export default function UploadZone({
                 </button>
               </div>
             ))}
-            <p className="text-[11px] text-[var(--text-secondary)]">
-              UI preview staged locally. Server-side PDF extraction & FAISS indexing connect in the next phase.
+            <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+              Preview staged locally — live backend PDF extraction &amp; FAISS indexing connect in the next phase.
             </p>
           </div>
         )}

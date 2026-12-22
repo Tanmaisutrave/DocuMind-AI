@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  BookOpen,
   CheckSquare,
   Columns3,
   FileText,
@@ -34,7 +35,7 @@ export default function AIChatWorkspacePage() {
   const [messages, setMessages] = useState(DEMO_CHAT_MESSAGES);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [layoutPreset, setLayoutPreset] = useState("balanced");
-  const [rightTab, setRightTab] = useState("chat"); // mobile/compact tab or combined on desktop
+  const [compactTab, setCompactTab] = useState("chat");
   const [docSearch, setDocSearch] = useState("");
 
   const activePdf = useMemo(
@@ -95,25 +96,36 @@ export default function AIChatWorkspacePage() {
       role: "assistant",
       timestamp: nowLabel,
       content:
-        "Preview Notice: Live Gemini RAG retrieval and FAISS vector search are not connected yet. Once wired in the RAG integration phase, this panel will stream grounded answers with clickable page citations.",
+        "Demo UI Notice: Live Gemini RAG generation and FAISS vector retrieval are not connected yet. Once wired in the backend RAG phase, answers here will cite real indexed PDF pages.",
     };
 
     setMessages((prev) => [...prev, userMsg, noticeMsg]);
   };
 
-  const centerSpan =
-    layoutPreset === "reader"
-      ? "lg:col-span-6"
+  // Grid spans for responsive multi-panel workspace
+  const centerColClass = leftCollapsed
+    ? layoutPreset === "reader"
+      ? "lg:col-span-7 xl:col-span-6"
       : layoutPreset === "chat"
-      ? "lg:col-span-3"
-      : "lg:col-span-5";
+      ? "lg:col-span-4 xl:col-span-3"
+      : "lg:col-span-6 xl:col-span-5"
+    : layoutPreset === "reader"
+    ? "lg:col-span-6 xl:col-span-5"
+    : layoutPreset === "chat"
+    ? "lg:col-span-4 xl:col-span-3"
+    : "lg:col-span-5 xl:col-span-4";
 
-  const rightSpan =
-    layoutPreset === "reader"
-      ? "lg:col-span-4"
+  const chatColClass = leftCollapsed
+    ? layoutPreset === "reader"
+      ? "lg:col-span-5 xl:col-span-4"
       : layoutPreset === "chat"
-      ? "lg:col-span-7"
-      : "lg:col-span-5";
+      ? "lg:col-span-8 xl:col-span-6"
+      : "lg:col-span-6 xl:col-span-4"
+    : layoutPreset === "reader"
+    ? "lg:col-span-4 xl:col-span-3"
+    : layoutPreset === "chat"
+    ? "lg:col-span-6 xl:col-span-5"
+    : "lg:col-span-5 xl:col-span-4";
 
   return (
     <DashboardLayout fullBleed>
@@ -145,7 +157,10 @@ export default function AIChatWorkspacePage() {
 
         <div className="flex items-center gap-2">
           <div className="hidden items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 lg:flex">
-            <Columns3 className="mx-1.5 h-3.5 w-3.5 text-[var(--text-secondary)]" aria-hidden="true" />
+            <Columns3
+              className="mx-1.5 h-3.5 w-3.5 text-[var(--text-secondary)]"
+              aria-hidden="true"
+            />
             {LAYOUT_PRESETS.map((preset) => (
               <button
                 key={preset.id}
@@ -164,7 +179,10 @@ export default function AIChatWorkspacePage() {
 
           <button
             type="button"
-            onClick={() => setMessages(DEMO_CHAT_MESSAGES)}
+            onClick={() => {
+              setMessages(DEMO_CHAT_MESSAGES);
+              setActiveCitation(null);
+            }}
             className="inline-flex items-center gap-1.5 rounded-full bg-[#164E3D] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#113D30]"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -173,9 +191,9 @@ export default function AIChatWorkspacePage() {
         </div>
       </div>
 
-      {/* Three-Panel Workspace */}
+      {/* Multi-Panel Workspace: Document Selection | PDF Preview | AI Chat | Sources */}
       <div className="grid gap-4 lg:h-[calc(100vh-11rem)] lg:grid-cols-12">
-        {/* LEFT PANEL: Document Selection */}
+        {/* 1. Document Selection Panel */}
         {!leftCollapsed && (
           <section
             aria-label="Document selection panel"
@@ -249,12 +267,10 @@ export default function AIChatWorkspacePage() {
           </section>
         )}
 
-        {/* CENTER PANEL: PDF Viewer */}
+        {/* 2. PDF Preview Panel */}
         <section
-          aria-label="PDF viewer panel"
-          className={`min-h-[420px] lg:min-h-0 ${
-            leftCollapsed ? "lg:col-span-6" : centerSpan
-          }`}
+          aria-label="PDF preview panel"
+          className={`min-h-[420px] lg:min-h-0 ${centerColClass}`}
         >
           <PDFViewer
             document={activePdf}
@@ -264,49 +280,63 @@ export default function AIChatWorkspacePage() {
           />
         </section>
 
-        {/* RIGHT PANEL: AI Conversation + Sources */}
+        {/* 3. AI Conversation Panel */}
         <section
-          aria-label="AI conversation and sources panel"
-          className={`surface-card flex min-h-[480px] flex-col overflow-hidden rounded-2xl lg:min-h-0 ${
-            leftCollapsed ? "lg:col-span-6" : rightSpan
-          }`}
+          aria-label="AI conversation panel"
+          className={`surface-card flex min-h-[460px] flex-col overflow-hidden rounded-2xl lg:min-h-0 ${chatColClass}`}
         >
-          {/* Toggle between Chat & Sources */}
           <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2.5">
-            <div className="flex items-center gap-1 rounded-xl bg-[var(--bg-surface-muted)] p-1">
-              <button
-                type="button"
-                onClick={() => setRightTab("chat")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
-                  rightTab === "chat"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
-                    : "text-[var(--text-secondary)]"
-                }`}
-              >
-                <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
-                Conversation
-              </button>
-              <button
-                type="button"
-                onClick={() => setRightTab("sources")}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
-                  rightTab === "sources"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
-                    : "text-[var(--text-secondary)]"
-                }`}
-              >
-                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                Sources ({allCitations.length})
-              </button>
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1 rounded-xl bg-[var(--bg-surface-muted)] p-1 xl:hidden">
+                <button
+                  type="button"
+                  onClick={() => setCompactTab("chat")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                    compactTab === "chat"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                      : "text-[var(--text-secondary)]"
+                  }`}
+                >
+                  <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
+                  Chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompactTab("sources")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold ${
+                    compactTab === "sources"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                      : "text-[var(--text-secondary)]"
+                  }`}
+                >
+                  <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                  Sources ({allCitations.length})
+                </button>
+              </div>
+
+              <span className="hidden items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)] xl:inline-flex">
+                <MessageSquareText className="h-4 w-4 text-[#164E3D] dark:text-[#DCE9D9]" />
+                AI Conversation
+              </span>
             </div>
 
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              <span className="h-2 w-2 rounded-full bg-[#C99B62]" />
-              UI Preview
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#C99B62]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#C99B62]">
+              Demo UI
             </span>
           </div>
 
-          {rightTab === "chat" ? (
+          {compactTab === "sources" ? (
+            <div className="flex-1 space-y-3 overflow-y-auto p-4 xl:hidden">
+              {allCitations.map((citation) => (
+                <SourceCitation
+                  key={citation.id}
+                  citation={citation}
+                  isActive={activeCitation?.id === citation.id}
+                  onViewInPdf={handleCitationJump}
+                />
+              ))}
+            </div>
+          ) : (
             <>
               <div className="flex-1 space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/45 p-4">
                 {messages.map((msg) => (
@@ -329,19 +359,35 @@ export default function AIChatWorkspacePage() {
                 />
               </div>
             </>
-          ) : (
-            <div className="flex-1 space-y-3 overflow-y-auto p-4">
-              {allCitations.map((citation) => (
-                <SourceCitation
-                  key={citation.id}
-                  citation={citation}
-                  isActive={activeCitation?.id === citation.id}
-                  onViewInPdf={handleCitationJump}
-                />
-              ))}
-            </div>
           )}
         </section>
+
+        {/* 4. Dedicated Source Citation Panel (Desktop XL) */}
+        <aside
+          aria-label="Source citation panel"
+          className="surface-card hidden flex-col overflow-hidden rounded-2xl xl:col-span-2 xl:flex"
+        >
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+            <div className="flex items-center gap-2">
+              <BookOpen className="h-4 w-4 text-[#164E3D] dark:text-[#DCE9D9]" aria-hidden="true" />
+              <h2 className="text-sm font-bold">Sources</h2>
+            </div>
+            <span className="rounded-full bg-[var(--bg-sage)] px-2 py-0.5 text-[11px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
+              {allCitations.length}
+            </span>
+          </div>
+
+          <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
+            {allCitations.map((citation) => (
+              <SourceCitation
+                key={citation.id}
+                citation={citation}
+                isActive={activeCitation?.id === citation.id}
+                onViewInPdf={handleCitationJump}
+              />
+            ))}
+          </div>
+        </aside>
       </div>
     </DashboardLayout>
   );

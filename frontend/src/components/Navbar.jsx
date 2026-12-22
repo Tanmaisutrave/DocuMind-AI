@@ -40,15 +40,15 @@ export default function Navbar() {
     { label: "Home", href: isLanding ? "#top" : "/" },
     { label: "Features", href: isLanding ? "#features" : "/#features" },
     { label: "How It Works", href: isLanding ? "#how-it-works" : "/#how-it-works" },
-    { label: "Workspace", href: "/dashboard" },
+    { label: "About", href: isLanding ? "#about" : "/#about" },
   ];
 
   return (
-    <header className="sticky top-0 z-40 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 backdrop-blur-md">
+    <header className="sticky top-0 z-40 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/92 backdrop-blur-md">
       <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3.5 sm:px-6 lg:px-8">
         <BrandLogo />
 
-        <nav className="hidden items-center gap-7 md:flex" aria-label="Main navigation">
+        <nav className="hidden items-center gap-8 md:flex" aria-label="Main navigation">
           {navLinks.map((item) =>
             item.href.startsWith("#") ? (
               <a
@@ -85,16 +85,17 @@ export default function Navbar() {
           </button>
 
           <Link
-            to="/login"
-            className="rounded-xl px-4 py-2 text-sm font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-muted)]"
+            to="/dashboard"
+            className="rounded-xl px-3.5 py-2 text-sm font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-muted)]"
           >
-            Login
+            Workspace
           </Link>
+
           <Link
-            to="/register"
+            to="/login"
             className="inline-flex items-center gap-1.5 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-all hover:bg-[#113D30]"
           >
-            Get Started
+            Login
             <ArrowRight className="h-4 w-4" aria-hidden="true" />
           </Link>
         </div>
@@ -126,7 +127,7 @@ export default function Navbar() {
 
       {mobileOpen && (
         <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-4 md:hidden">
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-2.5">
             {navLinks.map((item) =>
               item.href.startsWith("#") ? (
                 <a
@@ -150,18 +151,18 @@ export default function Navbar() {
             )}
             <div className="mt-2 flex gap-2 border-t border-[var(--border-subtle)] pt-3">
               <Link
-                to="/login"
+                to="/dashboard"
                 onClick={() => setMobileOpen(false)}
                 className="flex-1 rounded-xl border border-[var(--border-subtle)] px-4 py-2 text-center text-sm font-semibold text-[var(--text-primary)]"
               >
-                Login
+                Workspace
               </Link>
               <Link
-                to="/register"
+                to="/login"
                 onClick={() => setMobileOpen(false)}
-                className="flex-1 rounded-xl bg-[#164E3D] px-4 py-2 text-center text-sm font-semibold text-white"
+                className="flex-1 rounded-full bg-[#164E3D] px-4 py-2 text-center text-sm font-semibold text-white"
               >
-                Get Started
+                Login
               </Link>
             </div>
           </div>

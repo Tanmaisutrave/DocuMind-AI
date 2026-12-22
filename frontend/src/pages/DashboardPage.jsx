@@ -11,6 +11,7 @@ import DashboardLayout from "../components/DashboardLayout";
 import StatsCard from "../components/StatsCard";
 import DocumentCard from "../components/DocumentCard";
 import UploadZone from "../components/UploadZone";
+import { BotanicalLeaves } from "../components/BotanicalIllustration";
 import {
   DEMO_CONVERSATIONS,
   DEMO_DOCUMENTS,
@@ -37,7 +38,7 @@ export default function DashboardPage() {
       onSearchChange={setSearchQuery}
       searchPlaceholder="Search documents..."
     >
-      {/* Greeting & Quote Banner matching concept design */}
+      {/* Greeting & Botanical Quote Banner */}
       <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
           <h1 className="font-editorial text-3xl sm:text-4xl">
@@ -48,15 +49,26 @@ export default function DashboardPage() {
           </p>
         </div>
 
-        <div className="sage-card rounded-2xl px-5 py-3.5 text-sm italic text-[var(--text-primary)]">
-          &ldquo;Knowledge is just a question away.&rdquo;
+        <div className="sage-card relative overflow-hidden rounded-2xl px-6 py-4 text-sm italic text-[var(--text-primary)]">
+          <BotanicalLeaves className="pointer-events-none absolute -right-2 -bottom-2 h-16 w-20 text-[#164E3D] dark:text-[#DCE9D9]" />
+          <span className="relative z-10 font-medium">
+            &ldquo;Knowledge is just a question away.&rdquo;
+          </span>
         </div>
       </section>
 
-      {/* Temporary Demo Data Notice */}
-      <div className="mt-4 rounded-xl border border-[#C99B62]/35 bg-[#C99B62]/10 px-4 py-2 text-xs text-[var(--text-secondary)]">
-        <span className="font-semibold text-[var(--text-primary)]">UI Preview:</span>{" "}
-        Displaying sample workspace data until document upload &amp; RAG endpoints are connected.
+      {/* Clear distinction between Demo UI and Live Backend */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#C99B62]/35 bg-[#C99B62]/10 px-4 py-2 text-xs text-[var(--text-secondary)]">
+        <span>
+          <strong className="text-[var(--text-primary)]">Demo UI Preview:</strong>{" "}
+          Showing sample documents and metrics until backend PDF &amp; RAG routes are connected.
+        </span>
+        <Link
+          to="/settings"
+          className="font-semibold text-[#164E3D] hover:underline dark:text-[#DCE9D9]"
+        >
+          Check API Status →
+        </Link>
       </div>
 
       {/* Document Statistics */}
@@ -74,7 +86,7 @@ export default function DashboardPage() {
         ))}
       </section>
 
-      {/* Main Grid: Recent Documents + Recent Conversations + Quick Upload */}
+      {/* Main Grid: Recent Documents + Quick Upload + Recent Chats */}
       <section className="mt-6 grid gap-6 lg:grid-cols-12">
         <div className="space-y-6 lg:col-span-8">
           {/* Recent Documents */}
@@ -102,7 +114,7 @@ export default function DashboardPage() {
             </div>
           </div>
 
-          {/* Recent Conversations */}
+          {/* Recent Chat Section */}
           <div className="surface-card rounded-2xl p-5 sm:p-6">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-bold">Recent Conversations</h2>
@@ -142,11 +154,11 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* Quick Upload Panel */}
+        {/* Upload PDF Card */}
         <div className="lg:col-span-4">
           <UploadZone
             title="Upload Your PDF"
-            subtitle="Start asking grounded questions across your documents with Gemini & FAISS."
+            subtitle="Start asking questions about your documents."
           />
         </div>
       </section>
