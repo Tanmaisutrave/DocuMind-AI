@@ -1,9 +1,10 @@
-"""Document upload, indexing, semantic search, listing, streaming, and deletion endpoints."""
+"""Document upload, indexing, search, intelligence, streaming, and deletion endpoints."""
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.api.v1.endpoints.chat import get_current_owner_id
 from app.database.connection import get_db
 from app.schemas.document import (
     DocumentDeleteResponse,
@@ -17,6 +18,17 @@ from app.schemas.document import (
     SemanticSearchRequest,
     SemanticSearchResponse,
 )
+from app.schemas.intelligence import (
+    DocumentCompareRequest,
+    DocumentCompareResponse,
+    InsightsRequest,
+    InsightsResponse,
+    SuggestedQuestionsRequest,
+    SuggestedQuestionsResponse,
+    SummaryRequest,
+    SummaryResponse,
+)
+from app.services.comparison_service import compare_documents
 from app.services.document_service import (
     delete_document_by_id,
     get_document_file_path,
@@ -25,8 +37,17 @@ from app.services.document_service import (
     upload_and_process_document,
 )
 from app.services.indexing_service import index_document, semantic_search_documents
+from app.services.insights_service import extract_document_insights
+from app.services.rag_service import ChatModelClient
+from app.services.suggested_questions_service import generate_suggested_questions
+from app.services.summary_service import summarize_document
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+
+
+def get_intelligence_chat_client() -> ChatModelClient | None:
+    """Optional chat client dependency (None resolves the configured Gemini model)."""
+    return None
 
 
 @router.post(
@@ -42,11 +63,13 @@ async def upload_document(
         description="Automatically chunk and index into FAISS when Gemini API key is configured.",
     ),
     db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentUploadResponse:
     """Validate, store, extract text/pages with PyPDF, and save metadata to MySQL."""
     document = await upload_and_process_document(
         db=db,
         upload_file=file,
+        owner_id=owner_id,
         auto_index=auto_index,
     )
     return DocumentUploadResponse(
@@ -57,37 +80,24 @@ async def upload_document(
 
 
 @router.post(
-    "/{document_id}/index",
-    response_model=DocumentIndexResponse,
-    summary="Chunk and embed a document into FAISS",
+    "/compare",
+    response_model=DocumentCompareResponse,
+    summary="Compare two or more indexed PDF documents",
 )
-async def index_uploaded_document(
-    document_id: str,
-    force_reindex: bool = Query(
-        default=False,
-        description="Re-generate embeddings even if matching chunks are already indexed.",
-    ),
+async def compare_uploaded_documents(
+    payload: DocumentCompareRequest,
     db: Session = Depends(get_db),
-) -> DocumentIndexResponse:
-    """Split extracted PDF pages into chunks, generate Gemini embeddings, and update FAISS."""
-    result = index_document(
+    owner_id: str = Depends(get_current_owner_id),
+    chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
+) -> DocumentCompareResponse:
+    """Retrieve passages via FAISS across selected documents and synthesize a cited comparison."""
+    return compare_documents(
         db=db,
-        document_id=document_id,
-        force_reindex=force_reindex,
-    )
-    msg = (
-        "Document already indexed with current model and content; skipped repeated embedding."
-        if result.skipped_repeated_embedding
-        else "Document chunks embedded and indexed into FAISS successfully."
-    )
-    return DocumentIndexResponse(
-        success=True,
-        document_id=result.document_id,
-        embedding_status=result.embedding_status,
-        embedding_model=result.embedding_model,
-        chunk_count=result.chunk_count,
-        skipped_repeated_embedding=result.skipped_repeated_embedding,
-        message=msg,
+        document_ids=payload.document_ids,
+        comparison_question=payload.comparison_question,
+        owner_id=owner_id,
+        top_k_per_doc=payload.top_k_per_doc,
+        chat_client=chat_client,
     )
 
 
@@ -99,11 +109,13 @@ async def index_uploaded_document(
 async def search_documents(
     payload: SemanticSearchRequest,
     db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
 ) -> SemanticSearchResponse:
     """Query FAISS vector storage and return ranked passages with PDF page provenance."""
     model_name, matches = semantic_search_documents(
         db=db,
         query=payload.query,
+        owner_id=owner_id,
         document_ids=payload.document_ids,
         top_k=payload.top_k,
     )
@@ -126,6 +138,110 @@ async def search_documents(
     )
 
 
+@router.post(
+    "/{document_id}/index",
+    response_model=DocumentIndexResponse,
+    summary="Chunk and embed a document into FAISS",
+)
+async def index_uploaded_document(
+    document_id: str,
+    force_reindex: bool = Query(
+        default=False,
+        description="Re-generate embeddings even if matching chunks are already indexed.",
+    ),
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+) -> DocumentIndexResponse:
+    """Split extracted PDF pages into chunks, generate Gemini embeddings, and update FAISS."""
+    result = index_document(
+        db=db,
+        document_id=document_id,
+        owner_id=owner_id,
+        force_reindex=force_reindex,
+    )
+    msg = (
+        "Document already indexed with current model and content; skipped repeated embedding."
+        if result.skipped_repeated_embedding
+        else "Document chunks embedded and indexed into FAISS successfully."
+    )
+    return DocumentIndexResponse(
+        success=True,
+        document_id=result.document_id,
+        embedding_status=result.embedding_status,
+        embedding_model=result.embedding_model,
+        chunk_count=result.chunk_count,
+        skipped_repeated_embedding=result.skipped_repeated_embedding,
+        message=msg,
+    )
+
+
+@router.post(
+    "/{document_id}/summary",
+    response_model=SummaryResponse,
+    summary="Generate or retrieve an AI summary for a document",
+)
+async def create_document_summary(
+    document_id: str,
+    payload: SummaryRequest,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+    chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
+) -> SummaryResponse:
+    """Generate a brief, detailed, or executive summary from stored document pages."""
+    return summarize_document(
+        db=db,
+        document_id=document_id,
+        summary_type=payload.summary_type,
+        regenerate=payload.regenerate,
+        owner_id=owner_id,
+        chat_client=chat_client,
+    )
+
+
+@router.post(
+    "/{document_id}/insights",
+    response_model=InsightsResponse,
+    summary="Extract structured key insights and topics from a document",
+)
+async def create_document_insights(
+    document_id: str,
+    payload: InsightsRequest,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+    chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
+) -> InsightsResponse:
+    """Extract topics, keywords, findings with page provenance, entities, and conclusions."""
+    return extract_document_insights(
+        db=db,
+        document_id=document_id,
+        regenerate=payload.regenerate,
+        owner_id=owner_id,
+        chat_client=chat_client,
+    )
+
+
+@router.post(
+    "/{document_id}/suggested-questions",
+    response_model=SuggestedQuestionsResponse,
+    summary="Generate or retrieve suggested questions for a document",
+)
+async def create_suggested_questions(
+    document_id: str,
+    payload: SuggestedQuestionsRequest,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+    chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
+) -> SuggestedQuestionsResponse:
+    """Generate 5-10 categorized, non-duplicate questions answerable from the PDF."""
+    return generate_suggested_questions(
+        db=db,
+        document_id=document_id,
+        regenerate=payload.regenerate,
+        owner_id=owner_id,
+        chat_client=chat_client,
+    )
+
+
 @router.get(
     "",
     response_model=DocumentListResponse,
@@ -141,10 +257,12 @@ async def get_documents(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentListResponse:
     """Return uploaded documents ordered by newest first."""
     items, total = list_documents(
         db=db,
+        owner_id=owner_id,
         search=search,
         status_filter=processing_status,
         limit=limit,
@@ -166,9 +284,14 @@ async def get_documents(
 async def get_document_detail(
     document_id: str,
     db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentDetailResponse:
     """Return metadata and preserved 1-indexed page text for a document."""
-    document = get_document_with_pages(db=db, document_id=document_id)
+    document = get_document_with_pages(
+        db=db,
+        document_id=document_id,
+        owner_id=owner_id,
+    )
     return DocumentDetailResponse(
         document=DocumentSummaryItem.model_validate(document),
         pages=[DocumentPageItem.model_validate(page) for page in document.pages],
@@ -182,9 +305,14 @@ async def get_document_detail(
 async def stream_document_file(
     document_id: str,
     db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
 ) -> FileResponse:
     """Serve the stored PDF file safely with sanitized download filename."""
-    document, file_path = get_document_file_path(db=db, document_id=document_id)
+    document, file_path = get_document_file_path(
+        db=db,
+        document_id=document_id,
+        owner_id=owner_id,
+    )
     return FileResponse(
         path=str(file_path),
         media_type="application/pdf",
@@ -200,9 +328,14 @@ async def stream_document_file(
 async def remove_document(
     document_id: str,
     db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentDeleteResponse:
     """Delete document metadata, extracted pages, FAISS vectors, and the stored PDF file."""
-    deleted_id, removed_vectors = delete_document_by_id(db=db, document_id=document_id)
+    deleted_id, removed_vectors = delete_document_by_id(
+        db=db,
+        document_id=document_id,
+        owner_id=owner_id,
+    )
     return DocumentDeleteResponse(
         success=True,
         deleted_id=deleted_id,

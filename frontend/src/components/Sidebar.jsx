@@ -2,6 +2,7 @@ import { NavLink, useNavigate } from "react-router-dom";
 import {
   FileText,
   FolderKanban,
+  GitCompareArrows,
   History,
   LayoutDashboard,
   LogOut,
@@ -18,6 +19,7 @@ const NAV_ITEMS = [
   { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard },
   { label: "My Documents", to: "/documents", icon: FileText },
   { label: "AI Chat", to: "/chat", icon: MessageSquareText },
+  { label: "Compare PDFs", to: "/compare", icon: GitCompareArrows },
   { label: "PDF Viewer", to: "/viewer", icon: BookOpen },
   { label: "Summaries", to: "/summaries", icon: Sparkles },
   { label: "Collections", to: "/collections", icon: FolderKanban },

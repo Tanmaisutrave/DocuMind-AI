@@ -31,6 +31,13 @@ export const documentsApi = {
     apiClient.post(`/documents/${documentId}/index`, null, {
       params: { force_reindex: forceReindex },
     }),
+  summarize: (documentId, payload) =>
+    apiClient.post(`/documents/${documentId}/summary`, payload),
+  insights: (documentId, payload) =>
+    apiClient.post(`/documents/${documentId}/insights`, payload),
+  suggestedQuestions: (documentId, payload) =>
+    apiClient.post(`/documents/${documentId}/suggested-questions`, payload),
+  compare: (payload) => apiClient.post("/documents/compare", payload),
   fileUrl: (documentId) => `${API_BASE_URL}/documents/${documentId}/file`,
 };
 

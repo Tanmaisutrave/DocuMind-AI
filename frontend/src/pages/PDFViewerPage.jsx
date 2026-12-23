@@ -11,11 +11,12 @@ import { DEMO_DOCUMENTS } from "../data/demoData";
 export default function PDFViewerPage() {
   const [searchParams] = useSearchParams();
   const initialId = searchParams.get("doc") || "";
+  const initialPage = Math.max(1, Number(searchParams.get("page")) || 1);
   const [docs, setDocs] = useState(DEMO_DOCUMENTS);
   const [selectedId, setSelectedId] = useState(initialId || DEMO_DOCUMENTS[0].id);
   const [liveDocDetail, setLiveDocDetail] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [currentPage, setCurrentPage] = useState(1);
+  const [currentPage, setCurrentPage] = useState(initialPage);
 
   useEffect(() => {
     let active = true;

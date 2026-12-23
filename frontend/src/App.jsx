@@ -11,6 +11,9 @@ const DocumentLibraryPage = lazy(() => import("./pages/DocumentLibraryPage"));
 const AIChatWorkspacePage = lazy(() => import("./pages/AIChatWorkspacePage"));
 const PDFViewerPage = lazy(() => import("./pages/PDFViewerPage"));
 const AISummariesPage = lazy(() => import("./pages/AISummariesPage"));
+const DocumentComparisonPage = lazy(() =>
+  import("./pages/DocumentComparisonPage")
+);
 const CollectionsPage = lazy(() => import("./pages/CollectionsPage"));
 const ChatHistoryPage = lazy(() => import("./pages/ChatHistoryPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
@@ -36,6 +39,7 @@ export default function App() {
             <Route path="/chat" element={<AIChatWorkspacePage />} />
             <Route path="/viewer" element={<PDFViewerPage />} />
             <Route path="/summaries" element={<AISummariesPage />} />
+            <Route path="/compare" element={<DocumentComparisonPage />} />
             <Route path="/collections" element={<CollectionsPage />} />
             <Route path="/history" element={<ChatHistoryPage />} />
             <Route path="/settings" element={<SettingsPage />} />

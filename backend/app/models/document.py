@@ -84,6 +84,23 @@ class Document(Base):
         cascade="all, delete-orphan",
         order_by="DocumentChunk.chunk_index",
     )
+    summaries: Mapped[list["DocumentSummary"]] = relationship(
+        "DocumentSummary",
+        back_populates="document",
+        cascade="all, delete-orphan",
+    )
+    insight: Mapped["DocumentInsight | None"] = relationship(
+        "DocumentInsight",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+    suggested_questions: Mapped[list["SuggestedQuestion"]] = relationship(
+        "SuggestedQuestion",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="SuggestedQuestion.display_order",
+    )
 
 
 class DocumentPage(Base):

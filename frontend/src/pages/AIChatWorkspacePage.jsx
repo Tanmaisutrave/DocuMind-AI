@@ -33,9 +33,11 @@ const LAYOUT_PRESETS = [
 ];
 
 export default function AIChatWorkspacePage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const requestedDocId = searchParams.get("doc") || "";
+  const requestedQuestion = searchParams.get("q") || "";
+  const autoSubmittedRef = useRef(false);
 
   const [documents, setDocuments] = useState([]);
   const [loadingDocs, setLoadingDocs] = useState(true);
@@ -284,6 +286,25 @@ export default function AIChatWorkspacePage() {
       setAsking(false);
     }
   };
+
+  useEffect(() => {
+    if (
+      autoSubmittedRef.current ||
+      loadingDocs ||
+      !requestedQuestion.trim() ||
+      indexedDocuments.length === 0
+    ) {
+      return;
+    }
+    if (selectedDocIds.length === 0 && !askAllMode) {
+      return;
+    }
+    autoSubmittedRef.current = true;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("q");
+    setSearchParams(nextParams, { replace: true });
+    handleSendQuestion(requestedQuestion.trim());
+  });
 
   const centerColClass = leftCollapsed
     ? layoutPreset === "reader"
