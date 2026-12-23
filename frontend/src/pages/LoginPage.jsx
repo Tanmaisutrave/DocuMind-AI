@@ -1,28 +1,52 @@
-import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { AlertCircle, ArrowRight, Lock, Mail } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { AlertCircle, ArrowRight, CheckCircle2, Loader2, Lock, Mail } from "lucide-react";
 import Navbar from "../components/Navbar";
+import { useAuth } from "../context/AuthContext";
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const [info, setInfo] = useState("");
+  const location = useLocation();
+  const { login, isAuthenticated, sessionExpired, clearSessionExpired } = useAuth();
 
-  const handleSubmit = (event) => {
+  const [email, setEmail] = useState(location.state?.email || "");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  const registeredBanner = Boolean(location.state?.registered);
+  const expiredBanner = Boolean(location.state?.expired || sessionExpired);
+  const redirectTarget = location.state?.from?.pathname
+    ? `${location.state.from.pathname}${location.state.from.search || ""}`
+    : "/dashboard";
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      navigate("/dashboard", { replace: true });
+    }
+  }, [isAuthenticated, navigate]);
+
+  const handleSubmit = async (event) => {
     event.preventDefault();
     setError("");
-    setInfo("");
+    clearSessionExpired();
 
-    if (!email.trim() || !password.trim()) {
+    if (!email.trim() || !password) {
       setError("Please enter both your email address and password.");
       return;
     }
 
-    setInfo(
-      "UI preview mode: JWT authentication connects once the backend auth endpoints are implemented. You can explore the workspace directly below."
-    );
+    setSubmitting(true);
+    try {
+      await login({ email: email.trim(), password });
+      navigate(redirectTarget, { replace: true });
+    } catch (err) {
+      setError(
+        err?.message || "Invalid email address or password. Please try again."
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -38,8 +62,25 @@ export default function LoginPage() {
             Sign in to DocuMind AI
           </h1>
           <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-            Access your PDF collections, saved chats, and AI summaries.
+            Access your private PDF library, saved conversations, and AI insights.
           </p>
+
+          {registeredBanner && (
+            <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#164E3D]/30 bg-[var(--bg-sage)]/60 px-3.5 py-2.5 text-xs font-medium text-[#164E3D] dark:text-[#DCE9D9]">
+              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Account created successfully. Please sign in to continue.</span>
+            </div>
+          )}
+
+          {expiredBanner && !error && (
+            <div
+              role="alert"
+              className="mt-4 flex items-center gap-2 rounded-xl border border-[#C99B62]/40 bg-[#C99B62]/15 px-3.5 py-2.5 text-xs font-medium text-[var(--text-primary)]"
+            >
+              <AlertCircle className="h-4 w-4 shrink-0 text-[#C99B62]" aria-hidden="true" />
+              <span>Your session has expired. Please sign in again.</span>
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
             <div>
@@ -57,6 +98,7 @@ export default function LoginPage() {
                 <input
                   id="login-email"
                   type="email"
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@domain.com"
@@ -80,6 +122,7 @@ export default function LoginPage() {
                 <input
                   id="login-password"
                   type="password"
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
@@ -98,29 +141,26 @@ export default function LoginPage() {
               </div>
             )}
 
-            {info && (
-              <div className="rounded-xl border border-[#164E3D]/25 bg-[var(--bg-sage)]/55 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
-                {info}
-              </div>
-            )}
-
             <button
               type="submit"
-              className="flex w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white transition-colors hover:bg-[#113D30]"
+              disabled={submitting}
+              className="flex w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white transition-colors hover:bg-[#113D30] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Sign In
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Signing In...
+                </>
+              ) : (
+                <>
+                  Sign In
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </>
+              )}
             </button>
           </form>
 
-          <div className="mt-5 flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-5 text-center text-xs text-[var(--text-secondary)]">
-            <button
-              type="button"
-              onClick={() => navigate("/dashboard")}
-              className="font-semibold text-[#164E3D] hover:underline dark:text-[#DCE9D9]"
-            >
-              Preview Dashboard Workspace →
-            </button>
+          <div className="mt-5 border-t border-[var(--border-subtle)] pt-5 text-center text-xs text-[var(--text-secondary)]">
             <p>
               Don&apos;t have an account?{" "}
               <Link to="/register" className="font-semibold text-[#C99B62] hover:underline">

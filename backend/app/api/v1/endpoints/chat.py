@@ -1,23 +1,35 @@
-"""Grounded RAG chat question-answering endpoints."""
+"""Authenticated RAG chat and persistent chat history endpoints."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
+from app.core.dependencies import get_current_owner_id
 from app.database.connection import get_db
 from app.schemas.chat import (
     ChatAskAllRequest,
     ChatAskRequest,
     ChatAskResponse,
+    ChatSessionCreateRequest,
+    ChatSessionDeleteResponse,
+    ChatSessionDetailResponse,
+    ChatSessionListResponse,
+    ChatSessionMessageRequest,
+    ChatSessionMessageResponse,
+    ChatSessionRenameRequest,
+    ChatSessionSummary,
     CitationItem,
+)
+from app.services.chat_history_service import (
+    create_chat_session,
+    delete_chat_session,
+    get_chat_session_detail,
+    list_chat_sessions,
+    rename_chat_session,
+    send_session_message,
 )
 from app.services.rag_service import RagAnswerResult, RagService
 
 router = APIRouter(prefix="/chat", tags=["RAG Chat"])
-
-
-def get_current_owner_id() -> str:
-    """Resolve owner identity strictly on the server (never from client input)."""
-    return "default"
 
 
 def get_rag_service() -> RagService:
@@ -88,3 +100,111 @@ async def ask_all_documents(
         top_k=payload.top_k,
     )
     return _to_chat_response(result)
+
+
+@router.post(
+    "/sessions",
+    response_model=ChatSessionSummary,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new persistent chat conversation",
+)
+async def create_session_endpoint(
+    payload: ChatSessionCreateRequest | None = None,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+) -> ChatSessionSummary:
+    """Create a chat session owned by the authenticated user."""
+    title = payload.title if payload is not None else None
+    return create_chat_session(db=db, owner_id=owner_id, title=title)
+
+
+@router.get(
+    "/sessions",
+    response_model=ChatSessionListResponse,
+    summary="List the current user's chat conversations",
+)
+async def list_sessions_endpoint(
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+) -> ChatSessionListResponse:
+    """List authenticated user's chat sessions ordered by updated_at descending."""
+    items = list_chat_sessions(db=db, owner_id=owner_id)
+    return ChatSessionListResponse(items=items, total=len(items))
+
+
+@router.get(
+    "/sessions/{session_id}",
+    response_model=ChatSessionDetailResponse,
+    summary="Get a chat conversation and its messages",
+)
+async def get_session_endpoint(
+    session_id: str,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+) -> ChatSessionDetailResponse:
+    """Return owned session metadata and ordered message history."""
+    return get_chat_session_detail(db=db, session_id=session_id, owner_id=owner_id)
+
+
+@router.patch(
+    "/sessions/{session_id}",
+    response_model=ChatSessionSummary,
+    summary="Rename a chat conversation",
+)
+async def rename_session_endpoint(
+    session_id: str,
+    payload: ChatSessionRenameRequest,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+) -> ChatSessionSummary:
+    """Update conversation title for an owned session."""
+    return rename_chat_session(
+        db=db,
+        session_id=session_id,
+        owner_id=owner_id,
+        title=payload.title,
+    )
+
+
+@router.delete(
+    "/sessions/{session_id}",
+    response_model=ChatSessionDeleteResponse,
+    summary="Delete a chat conversation and its messages",
+)
+async def delete_session_endpoint(
+    session_id: str,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+) -> ChatSessionDeleteResponse:
+    """Delete an owned chat session and cascade-delete all messages."""
+    deleted_id = delete_chat_session(db=db, session_id=session_id, owner_id=owner_id)
+    return ChatSessionDeleteResponse(
+        success=True,
+        deleted_id=deleted_id,
+        message="Conversation deleted successfully.",
+    )
+
+
+@router.post(
+    "/sessions/{session_id}/messages",
+    response_model=ChatSessionMessageResponse,
+    summary="Send a RAG question inside a persistent conversation",
+)
+async def send_session_message_endpoint(
+    session_id: str,
+    payload: ChatSessionMessageRequest,
+    db: Session = Depends(get_db),
+    owner_id: str = Depends(get_current_owner_id),
+    rag_service: RagService = Depends(get_rag_service),
+) -> ChatSessionMessageResponse:
+    """Save user question, run grounded RAG, save assistant reply & citations, and return result."""
+    return send_session_message(
+        db=db,
+        session_id=session_id,
+        owner_id=owner_id,
+        question=payload.question,
+        document_ids=payload.document_ids,
+        ask_all=payload.ask_all,
+        top_k=payload.top_k,
+        rag_service=rag_service,
+    )

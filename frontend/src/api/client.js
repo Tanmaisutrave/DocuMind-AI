@@ -1,15 +1,34 @@
 import axios from "axios";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api/v1";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
+const CSRF_COOKIE_NAME = "documind_csrf_token";
+const MUTATING_METHODS = new Set(["post", "put", "patch", "delete"]);
+
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+
+function getCookieValue(name) {
+  const prefix = `${name}=`;
+  const parts = document.cookie ? document.cookie.split("; ") : [];
+  for (const part of parts) {
+    if (part.startsWith(prefix)) {
+      return decodeURIComponent(part.slice(prefix.length));
+    }
+  }
+  return "";
+}
 
 /**
- * Shared Axios HTTP client configured for the DocuMind AI backend.
- * Authentication tokens and normalized error handling are wired centrally.
+ * Shared Axios HTTP client configured for credentialed HttpOnly cookie auth + CSRF protection.
+ * No JWT tokens are stored in localStorage.
  */
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 30000,
+  timeout: 45000,
+  withCredentials: true,
   headers: {
     "Content-Type": "application/json",
   },
@@ -17,9 +36,12 @@ const apiClient = axios.create({
 
 apiClient.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem("documind_access_token");
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
+    const method = (config.method || "get").toLowerCase();
+    if (MUTATING_METHODS.has(method)) {
+      const csrfToken = getCookieValue(CSRF_COOKIE_NAME);
+      if (csrfToken) {
+        config.headers["X-CSRF-Token"] = csrfToken;
+      }
     }
     return config;
   },
@@ -29,14 +51,26 @@ apiClient.interceptors.request.use(
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
+    const statusCode = error?.response?.status ?? null;
+    const requestUrl = error?.config?.url || "";
+    const isAuthProbe =
+      requestUrl.includes("/auth/login") ||
+      requestUrl.includes("/auth/register") ||
+      requestUrl.includes("/auth/me");
+
+    if (statusCode === 401 && !isAuthProbe && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+
+    const detail = error?.response?.data?.detail;
     const message =
       error?.response?.data?.error?.message ||
-      error?.response?.data?.detail ||
+      (typeof detail === "string" ? detail : null) ||
       error?.message ||
       "An unexpected network error occurred.";
 
     return Promise.reject({
-      status: error?.response?.status ?? null,
+      status: statusCode,
       code: error?.response?.data?.error?.code ?? "network_error",
       message,
       raw: error,

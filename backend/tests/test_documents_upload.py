@@ -11,6 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
+from app.core.dependencies import get_current_owner_id
 from app.database.base import Base
 from app.database.connection import get_db
 from app.main import create_application
@@ -128,6 +129,7 @@ def doc_client(
 
     app = create_application()
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_owner_id] = lambda: "test-user-docs"
 
     with TestClient(app) as client:
         yield client, upload_dir

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { ArrowRight, BookOpenCheck, Menu, Moon, Sun, X } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
+import { useAuth } from "../context/AuthContext";
 
 export function BrandLogo({ inverted = false }) {
   return (
@@ -33,6 +34,7 @@ export function BrandLogo({ inverted = false }) {
 export default function Navbar() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const { resolvedTheme, toggleTheme } = useTheme();
+  const { isAuthenticated } = useAuth();
   const location = useLocation();
   const isLanding = location.pathname === "/";
 
@@ -84,20 +86,32 @@ export default function Navbar() {
             )}
           </button>
 
-          <Link
-            to="/dashboard"
-            className="rounded-xl px-3.5 py-2 text-sm font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-muted)]"
-          >
-            Workspace
-          </Link>
+          {isAuthenticated ? (
+            <Link
+              to="/dashboard"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-all hover:bg-[#113D30]"
+            >
+              Dashboard
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </Link>
+          ) : (
+            <>
+              <Link
+                to="/register"
+                className="rounded-xl px-3.5 py-2 text-sm font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-surface-muted)]"
+              >
+                Register
+              </Link>
 
-          <Link
-            to="/login"
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-all hover:bg-[#113D30]"
-          >
-            Login
-            <ArrowRight className="h-4 w-4" aria-hidden="true" />
-          </Link>
+              <Link
+                to="/login"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#164E3D] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition-all hover:bg-[#113D30]"
+              >
+                Login
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </Link>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-2 md:hidden">

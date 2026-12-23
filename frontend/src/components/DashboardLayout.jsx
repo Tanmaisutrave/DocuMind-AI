@@ -4,7 +4,18 @@ import { Bell, Menu, Moon, Sun } from "lucide-react";
 import Sidebar from "./Sidebar";
 import SearchBar from "./SearchBar";
 import { useTheme } from "../context/ThemeContext";
-import { DEMO_USER } from "../data/demoData";
+import { useAuth } from "../context/AuthContext";
+
+function getUserDisplayParts(user) {
+  const fullName = user?.full_name?.trim() || "User";
+  const parts = fullName.split(/\s+/);
+  const firstName = parts[0] || "User";
+  const initials =
+    parts.length >= 2
+      ? `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase()
+      : fullName.slice(0, 2).toUpperCase();
+  return { firstName, initials };
+}
 
 export default function DashboardLayout({
   children,
@@ -15,7 +26,10 @@ export default function DashboardLayout({
 }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { resolvedTheme, toggleTheme } = useTheme();
+  const { user } = useAuth();
   const navigate = useNavigate();
+
+  const { firstName, initials } = getUserDisplayParts(user);
 
   const handleGlobalSearchSubmit = (value) => {
     if (onSearchChange) {
@@ -70,8 +84,8 @@ export default function DashboardLayout({
               <Link
                 to="/history"
                 className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
-                aria-label="Recent activity"
-                title="Recent activity"
+                aria-label="Chat history"
+                title="Chat history"
               >
                 <Bell className="h-4 w-4" aria-hidden="true" />
                 <span className="absolute top-2.5 right-2.5 h-2 w-2 rounded-full bg-[#C99B62]" />
@@ -82,10 +96,10 @@ export default function DashboardLayout({
                 className="inline-flex items-center gap-2.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pr-3.5 pl-1.5 transition-colors hover:border-[#164E3D]/40"
               >
                 <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#164E3D] text-xs font-bold text-white">
-                  {DEMO_USER.initials}
+                  {initials}
                 </span>
                 <span className="hidden text-sm font-semibold sm:inline">
-                  {DEMO_USER.firstName}
+                  {firstName}
                 </span>
               </Link>
             </div>

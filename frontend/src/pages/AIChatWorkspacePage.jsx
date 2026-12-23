@@ -3,18 +3,23 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
   BookOpen,
+  Check,
   CheckSquare,
   Columns3,
   FileText,
   Globe,
+  History,
   MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Plus,
   RefreshCw,
   Sparkles,
   Square,
+  Trash2,
   UploadCloud,
+  X,
 } from "lucide-react";
 import DashboardLayout from "../components/DashboardLayout";
 import PDFViewer from "../components/PDFViewer";
@@ -23,6 +28,7 @@ import ChatInput from "../components/ChatInput";
 import SourceCitation from "../components/SourceCitation";
 import LoadingIndicator from "../components/LoadingIndicator";
 import EmptyState from "../components/EmptyState";
+import ConfirmationModal from "../components/ConfirmationModal";
 import { chatApi, documentsApi } from "../api/endpoints";
 import { mapApiDocumentToUi } from "../utils/documentMapper";
 
@@ -32,30 +38,69 @@ const LAYOUT_PRESETS = [
   { id: "chat", label: "Focus Chat" },
 ];
 
+function mapSessionMessageToUi(msg) {
+  const mappedCitations = (msg.citations || []).map((cit, idx) => ({
+    id: `msg-${msg.id}-cit-${cit.chunk_id}-${idx}`,
+    documentId: cit.document_id,
+    documentTitle: cit.original_filename,
+    page: cit.page_number,
+    chunkId: cit.chunk_id,
+    snippet: cit.relevant_excerpt,
+  }));
+
+  return {
+    id: `msg-${msg.id}`,
+    role: msg.role,
+    timestamp: new Date(msg.created_at).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
+    content: msg.content,
+    citations: mappedCitations,
+    model: msg.model_name,
+    insufficientContext: Boolean(msg.insufficient_context),
+  };
+}
+
 export default function AIChatWorkspacePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const requestedDocId = searchParams.get("doc") || "";
+  const requestedSessionId = searchParams.get("session") || "";
   const requestedQuestion = searchParams.get("q") || "";
   const autoSubmittedRef = useRef(false);
 
+  // Documents state
   const [documents, setDocuments] = useState([]);
   const [loadingDocs, setLoadingDocs] = useState(true);
   const [docsError, setDocsError] = useState("");
   const [docDetailsById, setDocDetailsById] = useState({});
   const [indexingDocId, setIndexingDocId] = useState("");
-
   const [selectedDocIds, setSelectedDocIds] = useState([]);
   const [askAllMode, setAskAllMode] = useState(false);
   const [activePdfId, setActivePdfId] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [activeCitation, setActiveCitation] = useState(null);
 
+  // Persistent chat sessions state
+  const [sessions, setSessions] = useState([]);
+  const [loadingSessions, setLoadingSessions] = useState(true);
+  const [sessionsError, setSessionsError] = useState("");
+  const [activeSessionId, setActiveSessionId] = useState(requestedSessionId);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [renamingId, setRenamingId] = useState("");
+  const [renameDraft, setRenameDraft] = useState("");
+  const [sessionToDelete, setSessionToDelete] = useState(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+
+  // Conversation messages state
   const [messages, setMessages] = useState([]);
   const [asking, setAsking] = useState(false);
   const [chatError, setChatError] = useState("");
 
+  // Layout state
   const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [leftSection, setLeftSection] = useState("docs"); // "docs" | "chats"
   const [layoutPreset, setLayoutPreset] = useState("balanced");
   const [compactTab, setCompactTab] = useState("chat");
   const [docSearch, setDocSearch] = useState("");
@@ -70,7 +115,7 @@ export default function AIChatWorkspacePage() {
         const mapped = mapApiDocumentToUi(data.document, data.pages);
         setDocDetailsById((prev) => ({ ...prev, [docId]: mapped }));
       } catch {
-        // Viewer retains basic metadata if page detail request fails
+        // Keep metadata fallback
       }
     },
     [docDetailsById]
@@ -105,18 +150,73 @@ export default function AIChatWorkspacePage() {
         setSelectedDocIds([]);
       }
     } catch (err) {
-      setDocsError(
-        err?.message ||
-          "Unable to load documents. Ensure the FastAPI backend and MySQL database are running."
-      );
+      setDocsError(err?.message || "Unable to load your uploaded documents.");
     } finally {
       setLoadingDocs(false);
     }
   }, [requestedDocId]);
 
+  const loadSessionMessages = useCallback(
+    async (sessionId) => {
+      if (!sessionId) {
+        setMessages([]);
+        return;
+      }
+      setLoadingMessages(true);
+      setChatError("");
+      try {
+        const { data } = await chatApi.getSession(sessionId);
+        const uiMessages = (data.messages || []).map(mapSessionMessageToUi);
+        setMessages(uiMessages);
+        setActiveSessionId(sessionId);
+
+        // Focus the most recent citation's PDF page if available
+        const allCits = uiMessages.flatMap((m) => m.citations || []);
+        if (allCits.length > 0) {
+          const lastCit = allCits[allCits.length - 1];
+          setActiveCitation(lastCit);
+          if (lastCit.documentId) {
+            setActivePdfId(lastCit.documentId);
+            loadDocumentPages(lastCit.documentId);
+          }
+          setCurrentPage(lastCit.page);
+        } else {
+          setActiveCitation(null);
+        }
+      } catch (err) {
+        setChatError(err?.message || "Failed to load conversation messages.");
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [loadDocumentPages]
+  );
+
+  const fetchSessions = useCallback(async () => {
+    setLoadingSessions(true);
+    setSessionsError("");
+    try {
+      const { data } = await chatApi.listSessions();
+      const items = data.items || [];
+      setSessions(items);
+
+      if (requestedSessionId && items.some((s) => s.id === requestedSessionId)) {
+        await loadSessionMessages(requestedSessionId);
+      } else if (!requestedQuestion && items.length > 0 && !activeSessionId) {
+        await loadSessionMessages(items[0].id);
+      }
+    } catch (err) {
+      setSessionsError(err?.message || "Unable to load saved conversations.");
+    } finally {
+      setLoadingSessions(false);
+    }
+  }, [activeSessionId, loadSessionMessages, requestedQuestion, requestedSessionId]);
+
   useEffect(() => {
     fetchDocuments();
-  }, [fetchDocuments]);
+    fetchSessions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (activePdfId) {
@@ -158,6 +258,11 @@ export default function AIChatWorkspacePage() {
     return items;
   }, [messages]);
 
+  const activeSessionObj = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || null,
+    [activeSessionId, sessions]
+  );
+
   const toggleSelectedDoc = (doc) => {
     if (!doc.isIndexed) return;
     setAskAllMode(false);
@@ -190,6 +295,62 @@ export default function AIChatWorkspacePage() {
     }
   };
 
+  const handleCreateNewChat = async () => {
+    setChatError("");
+    try {
+      const { data } = await chatApi.createSession({});
+      setSessions((prev) => [data, ...prev]);
+      setActiveSessionId(data.id);
+      setMessages([]);
+      setActiveCitation(null);
+      setLeftSection("chats");
+    } catch (err) {
+      setChatError(err?.message || "Unable to create a new conversation.");
+    }
+  };
+
+  const handleSaveRename = async (sessionId) => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      setRenamingId("");
+      return;
+    }
+    try {
+      const { data } = await chatApi.renameSession(sessionId, { title: trimmed });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? data : s))
+      );
+      setRenamingId("");
+    } catch (err) {
+      setSessionsError(err?.message || "Failed to rename conversation.");
+    }
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (!sessionToDelete) return;
+    setDeletingSession(true);
+    try {
+      await chatApi.deleteSession(sessionToDelete.id);
+      const remaining = sessions.filter((s) => s.id !== sessionToDelete.id);
+      setSessions(remaining);
+      if (activeSessionId === sessionToDelete.id) {
+        if (remaining.length > 0) {
+          await loadSessionMessages(remaining[0].id);
+        } else {
+          setActiveSessionId("");
+          setMessages([]);
+          setActiveCitation(null);
+        }
+      }
+      setSessionToDelete(null);
+    } catch (err) {
+      setSessionsError(err?.message || "Failed to delete conversation.");
+      setSessionToDelete(null);
+    } finally {
+      setDeletingSession(false);
+    }
+  };
+
   const handleCitationJump = (citation) => {
     if (citation.documentId) {
       setActivePdfId(citation.documentId);
@@ -206,71 +367,66 @@ export default function AIChatWorkspacePage() {
       return;
     }
     if (!askAllMode && selectedDocIds.length === 0) {
-      setChatError("Select at least one indexed PDF or enable Search All PDFs.");
+      setChatError("Select at least one indexed PDF or enable Search All Indexed.");
       return;
     }
 
     setChatError("");
-    const nowLabel = new Date().toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    setAsking(true);
 
-    const userMsg = {
-      id: `user-${Date.now()}`,
+    let targetSessionId = activeSessionId;
+    const optimisticUserId = `pending-user-${Date.now()}`;
+    const optimisticMsg = {
+      id: optimisticUserId,
       role: "user",
-      timestamp: nowLabel,
+      timestamp: new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
       content: questionText,
     };
 
-    setMessages((prev) => [...prev, userMsg]);
-    setAsking(true);
+    setMessages((prev) => [...prev, optimisticMsg]);
 
     try {
-      const response = askAllMode
-        ? await chatApi.askAll({ question: questionText, top_k: 5 })
-        : await chatApi.ask({
-            question: questionText,
-            document_ids: selectedDocIds,
-            top_k: 5,
-          });
+      if (!targetSessionId) {
+        const created = await chatApi.createSession({});
+        targetSessionId = created.data.id;
+        setActiveSessionId(targetSessionId);
+        setSessions((prev) => [created.data, ...prev]);
+      }
 
-      const data = response.data;
-      const msgId = `assistant-${Date.now()}`;
-      const mappedCitations = (data.citations || []).map((cit, idx) => ({
-        id: `${msgId}-cit-${cit.chunk_id}-${idx}`,
-        documentId: cit.document_id,
-        documentTitle: cit.original_filename,
-        page: cit.page_number,
-        chunkId: cit.chunk_id,
-        snippet: cit.relevant_excerpt,
-      }));
+      const { data } = await chatApi.sendSessionMessage(targetSessionId, {
+        question: questionText,
+        document_ids: askAllMode ? null : selectedDocIds,
+        ask_all: askAllMode,
+        top_k: 5,
+      });
 
-      const assistantMsg = {
-        id: msgId,
-        role: "assistant",
-        timestamp: new Date().toLocaleTimeString([], {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        content: data.answer,
-        citations: mappedCitations,
-        model: data.model,
-        insufficientContext: Boolean(data.insufficient_context),
-      };
+      const savedUserUi = mapSessionMessageToUi(data.user_message);
+      const savedAssistantUi = mapSessionMessageToUi(data.assistant_message);
 
-      setMessages((prev) => [...prev, assistantMsg]);
+      setMessages((prev) => [
+        ...prev.filter((m) => m.id !== optimisticUserId),
+        savedUserUi,
+        savedAssistantUi,
+      ]);
 
-      if (mappedCitations.length > 0) {
-        handleCitationJump(mappedCitations[0]);
+      setSessions((prev) => {
+        const without = prev.filter((s) => s.id !== data.session.id);
+        return [data.session, ...without];
+      });
+
+      if (savedAssistantUi.citations.length > 0) {
+        handleCitationJump(savedAssistantUi.citations[0]);
       }
     } catch (err) {
       const errorMessage =
         err?.message ||
-        "Failed to generate an answer. Verify the backend and Gemini API key.";
+        "Failed to generate an answer. Verify your backend and Gemini API key.";
       setChatError(errorMessage);
       setMessages((prev) => [
-        ...prev,
+        ...prev.filter((m) => m.id !== optimisticUserId),
         {
           id: `err-${Date.now()}`,
           role: "assistant",
@@ -291,6 +447,7 @@ export default function AIChatWorkspacePage() {
     if (
       autoSubmittedRef.current ||
       loadingDocs ||
+      loadingSessions ||
       !requestedQuestion.trim() ||
       indexedDocuments.length === 0
     ) {
@@ -303,6 +460,9 @@ export default function AIChatWorkspacePage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.delete("q");
     setSearchParams(nextParams, { replace: true });
+    // Start a fresh session when jumping from a suggested question
+    setActiveSessionId("");
+    setMessages([]);
     handleSendQuestion(requestedQuestion.trim());
   });
 
@@ -339,7 +499,7 @@ export default function AIChatWorkspacePage() {
             type="button"
             onClick={() => setLeftCollapsed((prev) => !prev)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-muted)]"
-            aria-label={leftCollapsed ? "Show document panel" : "Hide document panel"}
+            aria-label={leftCollapsed ? "Show context panel" : "Hide context panel"}
           >
             {leftCollapsed ? (
               <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
@@ -347,12 +507,16 @@ export default function AIChatWorkspacePage() {
               <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
             )}
             <span className="hidden sm:inline">
-              Documents ({askAllMode ? indexedDocuments.length : selectedDocIds.length})
+              {askAllMode
+                ? `All PDFs (${indexedDocuments.length})`
+                : `PDFs (${selectedDocIds.length})`}
             </span>
           </button>
 
-          <div>
-            <h1 className="text-base font-bold sm:text-lg">Chat with DocuMind AI</h1>
+          <div className="min-w-0">
+            <h1 className="truncate text-base font-bold sm:text-lg">
+              {activeSessionObj ? activeSessionObj.title : "Chat with DocuMind AI"}
+            </h1>
             <p className="text-xs text-[var(--text-secondary)]">
               {askAllMode
                 ? `Searching all ${indexedDocuments.length} indexed PDF(s)`
@@ -387,11 +551,7 @@ export default function AIChatWorkspacePage() {
 
           <button
             type="button"
-            onClick={() => {
-              setMessages([]);
-              setActiveCitation(null);
-              setChatError("");
-            }}
+            onClick={handleCreateNewChat}
             className="inline-flex items-center gap-1.5 rounded-full bg-[#164E3D] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#113D30]"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -400,18 +560,21 @@ export default function AIChatWorkspacePage() {
         </div>
       </div>
 
-      {docsError && (
+      {(docsError || sessionsError) && (
         <div
           role="alert"
           className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-300"
         >
           <span className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {docsError}
+            {docsError || sessionsError}
           </span>
           <button
             type="button"
-            onClick={fetchDocuments}
+            onClick={() => {
+              fetchDocuments();
+              fetchSessions();
+            }}
             className="inline-flex items-center gap-1 font-semibold underline"
           >
             <RefreshCw className="h-3 w-3" />
@@ -420,126 +583,240 @@ export default function AIChatWorkspacePage() {
         </div>
       )}
 
-      {/* Multi-Panel Workspace: Document Selection | PDF Preview | AI Chat | Sources */}
+      {/* Multi-Panel Workspace */}
       <div className="grid gap-4 lg:h-[calc(100vh-11rem)] lg:grid-cols-12">
-        {/* 1. Document Selection Panel */}
+        {/* 1. Left Panel: Toggle between PDF Context & Saved Conversations */}
         {!leftCollapsed && (
           <section
-            aria-label="Document selection panel"
-            className="surface-card flex flex-col overflow-hidden rounded-2xl p-3.5 lg:col-span-2"
+            aria-label="Context and conversations panel"
+            className="surface-card flex flex-col overflow-hidden rounded-2xl p-3 lg:col-span-2"
           >
-            <div className="mb-2.5 flex items-center justify-between">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
-                PDF Context
-              </h2>
+            <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-surface-muted)] p-1">
               <button
                 type="button"
-                onClick={fetchDocuments}
-                className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-muted)]"
-                aria-label="Refresh document list"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loadingDocs ? "animate-spin" : ""}`} />
-              </button>
-            </div>
-
-            {indexedDocuments.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setAskAllMode((prev) => !prev)}
-                className={`mb-2.5 flex items-center justify-between rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
-                  askAllMode
-                    ? "border-[#164E3D] bg-[#164E3D] text-white"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 text-[var(--text-primary)] hover:border-[#164E3D]/40"
+                onClick={() => setLeftSection("docs")}
+                className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                  leftSection === "docs"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                    : "text-[var(--text-secondary)]"
                 }`}
               >
-                <span className="inline-flex items-center gap-1.5">
-                  <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-                  Search All Indexed
-                </span>
-                <span>{indexedDocuments.length}</span>
+                <FileText className="h-3 w-3" aria-hidden="true" />
+                PDFs
               </button>
-            )}
-
-            <input
-              type="search"
-              value={docSearch}
-              onChange={(e) => setDocSearch(e.target.value)}
-              placeholder="Filter PDFs..."
-              aria-label="Filter documents in chat"
-              className="mb-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-1.5 text-xs focus:border-[#164E3D] focus:outline-none"
-            />
-
-            <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
-              {loadingDocs ? (
-                <LoadingIndicator label="Loading PDFs..." variant="skeleton" />
-              ) : visibleDocs.length === 0 ? (
-                <div className="py-6 text-center text-xs text-[var(--text-secondary)]">
-                  No uploaded PDFs found.
-                </div>
-              ) : (
-                visibleDocs.map((doc) => {
-                  const isSelected = askAllMode
-                    ? doc.isIndexed
-                    : selectedDocIds.includes(doc.id);
-                  const isViewing = activePdfId === doc.id;
-                  return (
-                    <div
-                      key={doc.id}
-                      className={`rounded-xl border p-2.5 transition-all ${
-                        isViewing
-                          ? "border-[#164E3D] bg-[var(--bg-sage)]/55"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 hover:border-[#164E3D]/35"
-                      }`}
-                    >
-                      <div className="flex items-start gap-2">
-                        <button
-                          type="button"
-                          disabled={!doc.isIndexed}
-                          onClick={() => toggleSelectedDoc(doc)}
-                          className="mt-0.5 text-[#164E3D] disabled:cursor-not-allowed disabled:opacity-40 dark:text-[#DCE9D9]"
-                          aria-label={`Include ${doc.title} in chat search`}
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="h-4 w-4" />
-                          ) : (
-                            <Square className="h-4 w-4 opacity-55" />
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActivePdfId(doc.id);
-                            setCurrentPage(1);
-                          }}
-                          className="min-w-0 flex-1 text-left"
-                        >
-                          <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                            {doc.title}
-                          </p>
-                          <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                            {doc.pages} pages ·{" "}
-                            {doc.isIndexed ? `${doc.chunkCount} chunks` : doc.embeddingStatus}
-                          </p>
-                        </button>
-                      </div>
-
-                      {!doc.isIndexed && (
-                        <button
-                          type="button"
-                          disabled={indexingDocId === doc.id}
-                          onClick={() => handleIndexDocument(doc.id)}
-                          className="mt-2 flex w-full items-center justify-center gap-1 rounded-lg bg-[#164E3D]/10 py-1 text-[11px] font-semibold text-[#164E3D] hover:bg-[#164E3D]/20 disabled:opacity-50 dark:text-[#DCE9D9]"
-                        >
-                          <Sparkles className="h-3 w-3" aria-hidden="true" />
-                          {indexingDocId === doc.id ? "Indexing..." : "Index for AI Chat"}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })
-              )}
+              <button
+                type="button"
+                onClick={() => setLeftSection("chats")}
+                className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                  leftSection === "chats"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                    : "text-[var(--text-secondary)]"
+                }`}
+              >
+                <History className="h-3 w-3" aria-hidden="true" />
+                Chats ({sessions.length})
+              </button>
             </div>
+
+            {leftSection === "docs" ? (
+              <>
+                {indexedDocuments.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAskAllMode((prev) => !prev)}
+                    className={`mb-2.5 flex items-center justify-between rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                      askAllMode
+                        ? "border-[#164E3D] bg-[#164E3D] text-white"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 text-[var(--text-primary)] hover:border-[#164E3D]/40"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                      Search All
+                    </span>
+                    <span>{indexedDocuments.length}</span>
+                  </button>
+                )}
+
+                <input
+                  type="search"
+                  value={docSearch}
+                  onChange={(e) => setDocSearch(e.target.value)}
+                  placeholder="Filter PDFs..."
+                  aria-label="Filter documents in chat"
+                  className="mb-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-1.5 text-xs focus:border-[#164E3D] focus:outline-none"
+                />
+
+                <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
+                  {loadingDocs ? (
+                    <LoadingIndicator label="Loading PDFs..." variant="skeleton" />
+                  ) : visibleDocs.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-[var(--text-secondary)]">
+                      No uploaded PDFs found.
+                    </div>
+                  ) : (
+                    visibleDocs.map((doc) => {
+                      const isSelected = askAllMode
+                        ? doc.isIndexed
+                        : selectedDocIds.includes(doc.id);
+                      const isViewing = activePdfId === doc.id;
+                      return (
+                        <div
+                          key={doc.id}
+                          className={`rounded-xl border p-2.5 transition-all ${
+                            isViewing
+                              ? "border-[#164E3D] bg-[var(--bg-sage)]/55"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 hover:border-[#164E3D]/35"
+                          }`}
+                        >
+                          <div className="flex items-start gap-2">
+                            <button
+                              type="button"
+                              disabled={!doc.isIndexed}
+                              onClick={() => toggleSelectedDoc(doc)}
+                              className="mt-0.5 text-[#164E3D] disabled:cursor-not-allowed disabled:opacity-40 dark:text-[#DCE9D9]"
+                              aria-label={`Include ${doc.title} in chat search`}
+                            >
+                              {isSelected ? (
+                                <CheckSquare className="h-4 w-4" />
+                              ) : (
+                                <Square className="h-4 w-4 opacity-55" />
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActivePdfId(doc.id);
+                                setCurrentPage(1);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                {doc.title}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                                {doc.pages}p ·{" "}
+                                {doc.isIndexed
+                                  ? `${doc.chunkCount} chunks`
+                                  : doc.embeddingStatus}
+                              </p>
+                            </button>
+                          </div>
+
+                          {!doc.isIndexed && (
+                            <button
+                              type="button"
+                              disabled={indexingDocId === doc.id}
+                              onClick={() => handleIndexDocument(doc.id)}
+                              className="mt-2 flex w-full items-center justify-center gap-1 rounded-lg bg-[#164E3D]/10 py-1 text-[11px] font-semibold text-[#164E3D] hover:bg-[#164E3D]/20 disabled:opacity-50 dark:text-[#DCE9D9]"
+                            >
+                              <Sparkles className="h-3 w-3" aria-hidden="true" />
+                              {indexingDocId === doc.id ? "Indexing..." : "Index PDF"}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
+                {loadingSessions ? (
+                  <LoadingIndicator label="Loading chats..." variant="skeleton" />
+                ) : sessions.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-[var(--text-secondary)]">
+                    No saved conversations yet. Click New Chat to start one.
+                  </p>
+                ) : (
+                  sessions.map((session) => {
+                    const isActive = session.id === activeSessionId;
+                    const isRenaming = renamingId === session.id;
+                    return (
+                      <div
+                        key={session.id}
+                        className={`rounded-xl border p-2.5 transition-all ${
+                          isActive
+                            ? "border-[#164E3D] bg-[var(--bg-sage)]/55"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 hover:border-[#164E3D]/35"
+                        }`}
+                      >
+                        {isRenaming ? (
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") handleSaveRename(session.id);
+                                if (e.key === "Escape") setRenamingId("");
+                              }}
+                              aria-label="Conversation title"
+                              className="min-w-0 flex-1 rounded-lg border border-[#164E3D] bg-[var(--bg-surface)] px-2 py-1 text-xs focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleSaveRename(session.id)}
+                              className="rounded p-1 text-[#164E3D] hover:bg-[var(--bg-surface)]"
+                              aria-label="Save title"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingId("")}
+                              className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
+                              aria-label="Cancel rename"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => loadSessionMessages(session.id)}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                {session.title}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                                {session.message_count} messages
+                              </p>
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRenamingId(session.id);
+                                  setRenameDraft(session.title);
+                                }}
+                                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                                aria-label={`Rename ${session.title}`}
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSessionToDelete(session)}
+                                className="rounded p-1 text-[var(--text-secondary)] hover:bg-red-500/10 hover:text-red-600"
+                                aria-label={`Delete ${session.title}`}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
           </section>
         )}
 
@@ -597,7 +874,7 @@ export default function AIChatWorkspacePage() {
             </div>
 
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-sage)] px-2.5 py-0.5 text-[11px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
-              Grounded RAG
+              Saved in MySQL
             </span>
           </div>
 
@@ -623,8 +900,15 @@ export default function AIChatWorkspacePage() {
           ) : (
             <>
               <div className="flex-1 space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/45 p-4">
-                {loadingDocs ? (
-                  <LoadingIndicator label="Loading indexed documents..." variant="page" />
+                {loadingDocs || loadingMessages ? (
+                  <LoadingIndicator
+                    label={
+                      loadingMessages
+                        ? "Loading conversation history..."
+                        : "Loading indexed documents..."
+                    }
+                    variant="page"
+                  />
                 ) : indexedDocuments.length === 0 ? (
                   <EmptyState
                     icon={UploadCloud}
@@ -641,7 +925,7 @@ export default function AIChatWorkspacePage() {
                   <EmptyState
                     icon={MessageSquareText}
                     title="Ask a question about your PDFs"
-                    description="DocuMind AI retrieves relevant passages via FAISS and answers strictly from your selected documents with page citations."
+                    description="Questions and grounded Gemini answers with page citations are saved automatically to your account."
                   />
                 ) : (
                   messages.map((msg) => (
@@ -654,7 +938,7 @@ export default function AIChatWorkspacePage() {
                 )}
 
                 {asking && (
-                  <LoadingIndicator label="Retrieving passages & generating grounded answer..." />
+                  <LoadingIndicator label="Retrieving passages & saving grounded answer..." />
                 )}
                 <div ref={messagesEndRef} />
               </div>
@@ -721,6 +1005,16 @@ export default function AIChatWorkspacePage() {
           </div>
         </aside>
       </div>
+
+      <ConfirmationModal
+        open={Boolean(sessionToDelete)}
+        destructive
+        title="Delete Conversation"
+        message={`Permanently delete "${sessionToDelete?.title}" and all saved messages?`}
+        confirmLabel={deletingSession ? "Deleting..." : "Delete"}
+        onConfirm={handleConfirmDeleteSession}
+        onCancel={() => !deletingSession && setSessionToDelete(null)}
+      />
     </DashboardLayout>
   );
 }

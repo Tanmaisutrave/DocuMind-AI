@@ -1,7 +1,6 @@
 import apiClient from "./client";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000/api/v1";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
 export const healthApi = {
   check: (probeDb = false) =>
@@ -11,6 +10,7 @@ export const healthApi = {
 export const authApi = {
   login: (payload) => apiClient.post("/auth/login", payload),
   register: (payload) => apiClient.post("/auth/register", payload),
+  logout: () => apiClient.post("/auth/logout"),
   me: () => apiClient.get("/auth/me"),
   updateProfile: (payload) => apiClient.patch("/auth/me", payload),
 };
@@ -43,16 +43,15 @@ export const documentsApi = {
 
 export const chatApi = {
   listSessions: () => apiClient.get("/chat/sessions"),
+  createSession: (payload = {}) => apiClient.post("/chat/sessions", payload),
   getSession: (sessionId) => apiClient.get(`/chat/sessions/${sessionId}`),
+  renameSession: (sessionId, payload) =>
+    apiClient.patch(`/chat/sessions/${sessionId}`, payload),
+  deleteSession: (sessionId) => apiClient.delete(`/chat/sessions/${sessionId}`),
+  sendSessionMessage: (sessionId, payload) =>
+    apiClient.post(`/chat/sessions/${sessionId}/messages`, payload),
   ask: (payload) => apiClient.post("/chat/ask", payload),
   askAll: (payload) => apiClient.post("/chat/ask-all", payload),
-  deleteSession: (sessionId) => apiClient.delete(`/chat/sessions/${sessionId}`),
-};
-
-export const summariesApi = {
-  getForDocument: (documentId) => apiClient.get(`/summaries/${documentId}`),
-  generate: (documentId, options) =>
-    apiClient.post(`/summaries/${documentId}/generate`, options),
 };
 
 export const collectionsApi = {

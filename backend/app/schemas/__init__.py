@@ -1,9 +1,26 @@
 """Pydantic request and response schemas package."""
 
+from app.schemas.auth import (
+    AuthTokenResponse,
+    LogoutResponse,
+    UserLoginRequest,
+    UserRegisterRequest,
+    UserResponse,
+    UserUpdateRequest,
+)
 from app.schemas.chat import (
     ChatAskAllRequest,
     ChatAskRequest,
     ChatAskResponse,
+    ChatMessageItem,
+    ChatSessionCreateRequest,
+    ChatSessionDeleteResponse,
+    ChatSessionDetailResponse,
+    ChatSessionListResponse,
+    ChatSessionMessageRequest,
+    ChatSessionMessageResponse,
+    ChatSessionRenameRequest,
+    ChatSessionSummary,
     CitationItem,
 )
 from app.schemas.common import HealthResponse, RootResponse
@@ -39,9 +56,19 @@ from app.schemas.intelligence import (
 )
 
 __all__ = [
+    "AuthTokenResponse",
     "ChatAskAllRequest",
     "ChatAskRequest",
     "ChatAskResponse",
+    "ChatMessageItem",
+    "ChatSessionCreateRequest",
+    "ChatSessionDeleteResponse",
+    "ChatSessionDetailResponse",
+    "ChatSessionListResponse",
+    "ChatSessionMessageRequest",
+    "ChatSessionMessageResponse",
+    "ChatSessionRenameRequest",
+    "ChatSessionSummary",
     "CitationItem",
     "ComparisonCitation",
     "ComparisonContradiction",
@@ -61,6 +88,7 @@ __all__ = [
     "InsightFinding",
     "InsightsRequest",
     "InsightsResponse",
+    "LogoutResponse",
     "RootResponse",
     "SemanticSearchMatch",
     "SemanticSearchRequest",
@@ -71,4 +99,8 @@ __all__ = [
     "SummaryRequest",
     "SummaryResponse",
     "SummaryType",
+    "UserLoginRequest",
+    "UserRegisterRequest",
+    "UserResponse",
+    "UserUpdateRequest",
 ]

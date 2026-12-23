@@ -1,24 +1,36 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { AlertCircle, ArrowRight, Lock, Mail, User } from "lucide-react";
+import { AlertCircle, ArrowRight, Loader2, Lock, Mail, User } from "lucide-react";
 import Navbar from "../components/Navbar";
+import { useAuth } from "../context/AuthContext";
 
 export default function RegisterPage() {
   const navigate = useNavigate();
-  const [name, setName] = useState("");
+  const { register, isAuthenticated } = useAuth();
+
+  const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [info, setInfo] = useState("");
 
-  const handleSubmit = (event) => {
+  useEffect(() => {
+    if (isAuthenticated) {
+      navigate("/dashboard", { replace: true });
+    }
+  }, [isAuthenticated, navigate]);
+
+  const handleSubmit = async (event) => {
     event.preventDefault();
     setError("");
-    setInfo("");
 
-    if (!name.trim() || !email.trim() || !password) {
+    if (!fullName.trim() || !email.trim() || !password) {
       setError("All fields are required to create your account.");
+      return;
+    }
+    if (fullName.trim().length < 2) {
+      setError("Full name must be at least 2 characters.");
       return;
     }
     if (password.length < 8) {
@@ -30,9 +42,25 @@ export default function RegisterPage() {
       return;
     }
 
-    setInfo(
-      "UI preview mode: Account registration connects once backend auth endpoints are active."
-    );
+    setSubmitting(true);
+    try {
+      const normalizedEmail = email.trim().toLowerCase();
+      await register({
+        fullName: fullName.trim(),
+        email: normalizedEmail,
+        password,
+      });
+      navigate("/login", {
+        replace: true,
+        state: { registered: true, email: normalizedEmail },
+      });
+    } catch (err) {
+      setError(
+        err?.message || "Unable to create account. Please verify your details."
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -48,7 +76,7 @@ export default function RegisterPage() {
             Create your workspace
           </h1>
           <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-            Organize PDFs, build collections, and search with Gemini AI.
+            Organize PDFs, run semantic search, and save grounded AI conversations.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
@@ -67,8 +95,9 @@ export default function RegisterPage() {
                 <input
                   id="reg-name"
                   type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  autoComplete="name"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
                   placeholder="Tanmai Sutrave"
                   className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 py-2.5 pr-4 pl-10 text-sm focus:border-[#164E3D] focus:outline-none"
                 />
@@ -90,6 +119,7 @@ export default function RegisterPage() {
                 <input
                   id="reg-email"
                   type="email"
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@domain.com"
@@ -113,6 +143,7 @@ export default function RegisterPage() {
                 <input
                   id="reg-password"
                   type="password"
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Minimum 8 characters"
@@ -136,6 +167,7 @@ export default function RegisterPage() {
                 <input
                   id="reg-confirm"
                   type="password"
+                  autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Re-enter password"
@@ -154,29 +186,26 @@ export default function RegisterPage() {
               </div>
             )}
 
-            {info && (
-              <div className="rounded-xl border border-[#164E3D]/25 bg-[var(--bg-sage)]/55 px-3.5 py-2.5 text-xs leading-relaxed">
-                {info}
-              </div>
-            )}
-
             <button
               type="submit"
-              className="flex w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white transition-colors hover:bg-[#113D30]"
+              disabled={submitting}
+              className="flex w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white transition-colors hover:bg-[#113D30] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              Create Account
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Creating Account...
+                </>
+              ) : (
+                <>
+                  Create Account
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </>
+              )}
             </button>
           </form>
 
-          <div className="mt-5 flex flex-col gap-3 border-t border-[var(--border-subtle)] pt-5 text-center text-xs text-[var(--text-secondary)]">
-            <button
-              type="button"
-              onClick={() => navigate("/dashboard")}
-              className="font-semibold text-[#164E3D] hover:underline dark:text-[#DCE9D9]"
-            >
-              Preview Dashboard Workspace →
-            </button>
+          <div className="mt-5 border-t border-[var(--border-subtle)] pt-5 text-center text-xs text-[var(--text-secondary)]">
             <p>
               Already have an account?{" "}
               <Link to="/login" className="font-semibold text-[#C99B62] hover:underline">

@@ -10,8 +10,9 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.v1.endpoints.chat import get_current_owner_id, get_rag_service
+from app.api.v1.endpoints.chat import get_rag_service
 from app.core.config import settings
+from app.core.dependencies import get_current_owner_id
 from app.database.base import Base
 from app.database.connection import get_db
 from app.main import create_application

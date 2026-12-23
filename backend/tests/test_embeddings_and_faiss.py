@@ -402,6 +402,7 @@ def test_index_and_search_http_endpoints(
     """HTTP /index and /search endpoints index documents and return page-cited matches."""
     from fastapi.testclient import TestClient
 
+    from app.core.dependencies import get_current_owner_id
     from app.database.connection import get_db
     from app.main import create_application
 
@@ -435,6 +436,7 @@ def test_index_and_search_http_endpoints(
         yield db
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_owner_id] = lambda: "default"
 
     with TestClient(app) as client:
         idx_resp = client.post(f"/api/v1/documents/{doc.id}/index")

@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=60, ge=1, le=10080)
+    AUTH_COOKIE_NAME: str = "documind_access_token"
+    CSRF_COOKIE_NAME: str = "documind_csrf_token"
+    CSRF_HEADER_NAME: str = "X-CSRF-Token"
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = Field(default=15, ge=3, le=200)
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = Field(default=60, ge=10, le=3600)
 
     # CORS / Frontend origin
     FRONTEND_URL: str = "http://localhost:5173"

@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo } from "./Navbar";
+import { useAuth } from "../context/AuthContext";
 
 const NAV_ITEMS = [
   { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard },
@@ -30,11 +31,12 @@ const NAV_ITEMS = [
 
 export default function Sidebar({ mobileOpen, onClose }) {
   const navigate = useNavigate();
+  const { logout } = useAuth();
 
-  const handleLogout = () => {
-    localStorage.removeItem("documind_access_token");
+  const handleLogout = async () => {
+    await logout();
     if (onClose) onClose();
-    navigate("/login");
+    navigate("/login", { replace: true });
   };
 
   const navContent = (

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from app.api.v1.endpoints.chat import get_current_owner_id
+from app.core.dependencies import get_current_owner_id
 from app.database.connection import get_db
 from app.schemas.document import (
     DocumentDeleteResponse,

@@ -1,7 +1,10 @@
-"""Password hashing and JWT token helpers."""
+"""Password hashing, JWT token generation/validation, and CSRF helpers."""
 
 from datetime import datetime, timedelta, timezone
+import hmac
+import secrets
 from typing import Any
+from uuid import uuid4
 
 import jwt
 from pwdlib import PasswordHash
@@ -21,12 +24,22 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return password_hash.verify(plain_password, hashed_password)
 
 
+def generate_csrf_token() -> str:
+    """Generate a cryptographically random CSRF token."""
+    return secrets.token_urlsafe(32)
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    """Compare two secrets in constant time."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def create_access_token(
     subject: str | int,
     expires_delta: timedelta | None = None,
     extra_claims: dict[str, Any] | None = None,
 ) -> str:
-    """Create a signed JWT access token."""
+    """Create a signed JWT access token with unique jti and expiration."""
     now = datetime.now(timezone.utc)
     expire = now + (
         expires_delta
@@ -35,6 +48,8 @@ def create_access_token(
     )
     payload: dict[str, Any] = {
         "sub": str(subject),
+        "jti": str(uuid4()),
+        "type": "access",
         "iat": now,
         "exp": expire,
     }
@@ -49,4 +64,5 @@ def decode_access_token(token: str) -> dict[str, Any]:
         token,
         settings.SECRET_KEY,
         algorithms=[settings.ALGORITHM],
+        options={"require": ["sub", "exp", "iat"]},
     )
