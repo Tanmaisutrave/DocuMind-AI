@@ -48,10 +48,23 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "storage/uploads"
     MAX_UPLOAD_SIZE_MB: int = Field(default=25, ge=1, le=200)
 
+    # Chunking, embeddings & FAISS vector storage
+    FAISS_DIR: str = "storage/faiss"
+    CHUNK_SIZE: int = Field(default=1000, ge=100, le=8000)
+    CHUNK_OVERLAP: int = Field(default=200, ge=0, le=2000)
+    EMBEDDING_BATCH_SIZE: int = Field(default=32, ge=1, le=250)
+
     @property
     def upload_root_path(self) -> Path:
         """Resolve a persistent upload root path anchored inside the backend directory."""
         candidate = Path(self.UPLOAD_DIR)
+        resolved = candidate.resolve() if candidate.is_absolute() else (BACKEND_ROOT / candidate).resolve()
+        return resolved
+
+    @property
+    def faiss_root_path(self) -> Path:
+        """Resolve a persistent FAISS index root path anchored inside the backend directory."""
+        candidate = Path(self.FAISS_DIR)
         resolved = candidate.resolve() if candidate.is_absolute() else (BACKEND_ROOT / candidate).resolve()
         return resolved
 

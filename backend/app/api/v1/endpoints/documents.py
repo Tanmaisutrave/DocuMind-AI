@@ -1,4 +1,4 @@
-"""Document upload, listing, inspection, file streaming, and deletion endpoints."""
+"""Document upload, indexing, semantic search, listing, streaming, and deletion endpoints."""
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
@@ -8,10 +8,14 @@ from app.database.connection import get_db
 from app.schemas.document import (
     DocumentDeleteResponse,
     DocumentDetailResponse,
+    DocumentIndexResponse,
     DocumentListResponse,
     DocumentPageItem,
     DocumentSummaryItem,
     DocumentUploadResponse,
+    SemanticSearchMatch,
+    SemanticSearchRequest,
+    SemanticSearchResponse,
 )
 from app.services.document_service import (
     delete_document_by_id,
@@ -20,6 +24,7 @@ from app.services.document_service import (
     list_documents,
     upload_and_process_document,
 )
+from app.services.indexing_service import index_document, semantic_search_documents
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
@@ -32,14 +37,92 @@ router = APIRouter(prefix="/documents", tags=["Documents"])
 )
 async def upload_document(
     file: UploadFile = File(..., description="PDF document to upload and extract"),
+    auto_index: bool = Query(
+        default=True,
+        description="Automatically chunk and index into FAISS when Gemini API key is configured.",
+    ),
     db: Session = Depends(get_db),
 ) -> DocumentUploadResponse:
     """Validate, store, extract text/pages with PyPDF, and save metadata to MySQL."""
-    document = await upload_and_process_document(db=db, upload_file=file)
+    document = await upload_and_process_document(
+        db=db,
+        upload_file=file,
+        auto_index=auto_index,
+    )
     return DocumentUploadResponse(
         success=True,
         message="PDF uploaded and processed successfully.",
         document=DocumentSummaryItem.model_validate(document),
+    )
+
+
+@router.post(
+    "/{document_id}/index",
+    response_model=DocumentIndexResponse,
+    summary="Chunk and embed a document into FAISS",
+)
+async def index_uploaded_document(
+    document_id: str,
+    force_reindex: bool = Query(
+        default=False,
+        description="Re-generate embeddings even if matching chunks are already indexed.",
+    ),
+    db: Session = Depends(get_db),
+) -> DocumentIndexResponse:
+    """Split extracted PDF pages into chunks, generate Gemini embeddings, and update FAISS."""
+    result = index_document(
+        db=db,
+        document_id=document_id,
+        force_reindex=force_reindex,
+    )
+    msg = (
+        "Document already indexed with current model and content; skipped repeated embedding."
+        if result.skipped_repeated_embedding
+        else "Document chunks embedded and indexed into FAISS successfully."
+    )
+    return DocumentIndexResponse(
+        success=True,
+        document_id=result.document_id,
+        embedding_status=result.embedding_status,
+        embedding_model=result.embedding_model,
+        chunk_count=result.chunk_count,
+        skipped_repeated_embedding=result.skipped_repeated_embedding,
+        message=msg,
+    )
+
+
+@router.post(
+    "/search",
+    response_model=SemanticSearchResponse,
+    summary="Semantic search across indexed PDF documents",
+)
+async def search_documents(
+    payload: SemanticSearchRequest,
+    db: Session = Depends(get_db),
+) -> SemanticSearchResponse:
+    """Query FAISS vector storage and return ranked passages with PDF page provenance."""
+    model_name, matches = semantic_search_documents(
+        db=db,
+        query=payload.query,
+        document_ids=payload.document_ids,
+        top_k=payload.top_k,
+    )
+    return SemanticSearchResponse(
+        query=payload.query,
+        embedding_model=model_name,
+        matches=[
+            SemanticSearchMatch(
+                chunk_id=item.chunk_id,
+                chunk_uid=item.chunk_uid,
+                document_id=item.document_id,
+                original_filename=item.original_filename,
+                page_number=item.page_number,
+                chunk_index=item.chunk_index,
+                score=item.score,
+                content=item.content,
+            )
+            for item in matches
+        ],
     )
 
 
@@ -118,10 +201,11 @@ async def remove_document(
     document_id: str,
     db: Session = Depends(get_db),
 ) -> DocumentDeleteResponse:
-    """Delete document metadata, extracted pages, and the stored PDF file."""
-    deleted_id = delete_document_by_id(db=db, document_id=document_id)
+    """Delete document metadata, extracted pages, FAISS vectors, and the stored PDF file."""
+    deleted_id, removed_vectors = delete_document_by_id(db=db, document_id=document_id)
     return DocumentDeleteResponse(
         success=True,
         deleted_id=deleted_id,
-        message="Document deleted successfully.",
+        removed_vectors=removed_vectors,
+        message="Document and associated vector index entries deleted successfully.",
     )

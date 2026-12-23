@@ -104,9 +104,13 @@ def doc_client(
     """Provide a TestClient backed by an isolated test DB and persistent upload folder."""
     db_file = tmp_path / "test_documents.db"
     upload_dir = tmp_path / "persistent_uploads"
+    faiss_dir = tmp_path / "persistent_faiss"
     upload_dir.mkdir(parents=True, exist_ok=True)
+    faiss_dir.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
+    monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
 
     engine = create_engine(
         f"sqlite:///{db_file}",
