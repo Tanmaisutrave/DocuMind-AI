@@ -5,6 +5,11 @@ export function CitationPill({ citation, active = false, onClick }) {
     <button
       type="button"
       onClick={onClick}
+      title={
+        citation.documentTitle
+          ? `${citation.documentTitle} — Page ${citation.page}`
+          : `Page ${citation.page}`
+      }
       className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold transition-all ${
         active
           ? "border-[#164E3D] bg-[#164E3D] text-white"

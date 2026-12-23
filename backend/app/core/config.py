@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP: int = Field(default=200, ge=0, le=2000)
     EMBEDDING_BATCH_SIZE: int = Field(default=32, ge=1, le=250)
 
+    # RAG question-answering configuration
+    RAG_TOP_K: int = Field(default=5, ge=1, le=20)
+    RAG_SIMILARITY_THRESHOLD: float = Field(default=0.30, ge=0.0, le=1.0)
+    RAG_MAX_QUESTION_LENGTH: int = Field(default=2000, ge=50, le=10000)
+    RAG_MAX_CONTEXT_CHARS: int = Field(default=16000, ge=1000, le=100000)
+
     @property
     def upload_root_path(self) -> Path:
         """Resolve a persistent upload root path anchored inside the backend directory."""

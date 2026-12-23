@@ -27,6 +27,10 @@ export const documentsApi = {
     });
   },
   remove: (documentId) => apiClient.delete(`/documents/${documentId}`),
+  index: (documentId, forceReindex = false) =>
+    apiClient.post(`/documents/${documentId}/index`, null, {
+      params: { force_reindex: forceReindex },
+    }),
   fileUrl: (documentId) => `${API_BASE_URL}/documents/${documentId}/file`,
 };
 
@@ -34,6 +38,7 @@ export const chatApi = {
   listSessions: () => apiClient.get("/chat/sessions"),
   getSession: (sessionId) => apiClient.get(`/chat/sessions/${sessionId}`),
   ask: (payload) => apiClient.post("/chat/ask", payload),
+  askAll: (payload) => apiClient.post("/chat/ask-all", payload),
   deleteSession: (sessionId) => apiClient.delete(`/chat/sessions/${sessionId}`),
 };
 

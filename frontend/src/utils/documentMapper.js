@@ -39,6 +39,11 @@ export function mapApiDocumentToUi(doc, pages = null) {
     collectionName: "Uploaded PDFs",
     status: statusLabel,
     rawStatus: doc.processing_status,
+    embeddingStatus: doc.embedding_status ?? "pending",
+    embeddingModel: doc.embedding_model ?? null,
+    chunkCount: doc.chunk_count ?? 0,
+    isIndexed:
+      doc.embedding_status === "indexed" && (doc.chunk_count ?? 0) > 0,
     extractedCharCount: doc.extracted_char_count ?? 0,
     description: doc.pdf_title
       ? `${doc.pdf_title}${doc.pdf_author ? ` — ${doc.pdf_author}` : ""}`

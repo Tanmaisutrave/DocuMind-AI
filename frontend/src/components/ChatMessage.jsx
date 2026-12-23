@@ -1,4 +1,4 @@
-import { BookOpenCheck, CheckCheck } from "lucide-react";
+import { AlertCircle, BookOpenCheck, CheckCheck, Info } from "lucide-react";
 import { CitationPill } from "./SourceCitation";
 
 export default function ChatMessage({ message, onSelectCitation }) {
@@ -20,12 +20,43 @@ export default function ChatMessage({ message, onSelectCitation }) {
 
   return (
     <div className="flex items-start gap-3">
-      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]">
-        <BookOpenCheck className="h-4 w-4" aria-hidden="true" />
+      <div
+        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+          message.isError
+            ? "bg-red-100 text-red-700 dark:bg-red-950/50 dark:text-red-300"
+            : "bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]"
+        }`}
+      >
+        {message.isError ? (
+          <AlertCircle className="h-4 w-4" aria-hidden="true" />
+        ) : (
+          <BookOpenCheck className="h-4 w-4" aria-hidden="true" />
+        )}
       </div>
 
-      <div className="surface-card max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3.5 text-sm">
-        <p className="whitespace-pre-line leading-relaxed text-[var(--text-primary)]">
+      <div
+        className={`surface-card max-w-[88%] rounded-2xl rounded-tl-sm px-4 py-3.5 text-sm ${
+          message.isError
+            ? "border-red-300 bg-red-50/70 dark:border-red-900/50 dark:bg-red-950/25"
+            : ""
+        }`}
+      >
+        {message.insufficientContext && !message.isError && (
+          <div className="mb-2.5 flex items-center gap-1.5 rounded-lg border border-[#C99B62]/40 bg-[#C99B62]/10 px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)]">
+            <Info className="h-3.5 w-3.5 shrink-0 text-[#C99B62]" aria-hidden="true" />
+            <span>
+              Insufficient context in selected documents to verify a complete answer.
+            </span>
+          </div>
+        )}
+
+        <p
+          className={`whitespace-pre-line leading-relaxed ${
+            message.isError
+              ? "text-red-700 dark:text-red-300"
+              : "text-[var(--text-primary)]"
+          }`}
+        >
           {message.content}
         </p>
 
@@ -46,9 +77,10 @@ export default function ChatMessage({ message, onSelectCitation }) {
           </div>
         )}
 
-        <p className="mt-2 text-right text-[11px] text-[var(--text-secondary)]">
-          {message.timestamp}
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+          <span>{message.model ? `Model: ${message.model}` : ""}</span>
+          <span>{message.timestamp}</span>
+        </div>
       </div>
     </div>
   );
