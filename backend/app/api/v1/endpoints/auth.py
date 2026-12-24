@@ -1,14 +1,16 @@
 """Authentication endpoints: register, login, current user profile, and logout."""
 
 from fastapi import APIRouter, Depends, Request, Response, status
+from pymongo.asynchronous.database import AsyncDatabase
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.dependencies import extract_token_and_payload, get_current_user
 from app.core.security import generate_csrf_token
-from app.database.connection import get_db
-from app.models.user import User
+from app.database.connection import get_optional_mysql_db
+from app.database.mongo import get_mongo_database
 from app.schemas.auth import (
+    AuthenticatedUser,
     AuthTokenResponse,
     LogoutResponse,
     UserLoginRequest,
@@ -64,14 +66,16 @@ def _clear_auth_cookies(response: Response) -> None:
 )
 async def register(
     payload: UserRegisterRequest,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
+    mysql_db: Session | None = Depends(get_optional_mysql_db),
 ) -> UserResponse:
-    """Validate input, hash password with Argon2, and create user."""
-    user = register_user(
-        db=db,
+    """Validate input, hash password with Argon2, and persist authoritative MongoDB user."""
+    user = await register_user(
+        mongo_db=mongo_db,
         full_name=payload.full_name,
         email=payload.email,
         password=payload.password,
+        mysql_db=mysql_db,
     )
     return UserResponse.model_validate(user)
 
@@ -85,12 +89,12 @@ async def login(
     payload: UserLoginRequest,
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
 ) -> AuthTokenResponse:
-    """Authenticate credentials, set HttpOnly + CSRF cookies, and return bearer token."""
+    """Authenticate credentials against MongoDB, set HttpOnly + CSRF cookies, and return bearer JWT."""
     client_ip = request.client.host if request.client else "unknown"
-    user, access_token = authenticate_user(
-        db=db,
+    user, access_token = await authenticate_user(
+        mongo_db=mongo_db,
         email=payload.email,
         password=payload.password,
         client_ip=client_ip,
@@ -110,9 +114,9 @@ async def login(
     summary="Get authenticated user profile",
 )
 async def read_current_user(
-    current_user: User = Depends(get_current_user),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> UserResponse:
-    """Return safe profile data for the currently authenticated user."""
+    """Return safe profile data for the currently authenticated MongoDB user."""
     return UserResponse.model_validate(current_user)
 
 
@@ -123,11 +127,18 @@ async def read_current_user(
 )
 async def patch_current_user(
     payload: UserUpdateRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
+    mysql_db: Session | None = Depends(get_optional_mysql_db),
 ) -> UserResponse:
-    """Update editable profile fields for the authenticated user."""
-    updated = update_user_profile(db=db, user=current_user, full_name=payload.full_name)
+    """Update editable profile fields in MongoDB and sync transitional MySQL mirror."""
+    updated = await update_user_profile(
+        mongo_db=mongo_db,
+        user_id=current_user.id,
+        full_name=payload.full_name,
+        email=payload.email,
+        mysql_db=mysql_db,
+    )
     return UserResponse.model_validate(updated)
 
 
@@ -139,13 +150,13 @@ async def patch_current_user(
 async def logout(
     request: Request,
     response: Response,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> LogoutResponse:
-    """Revoke the current JWT jti in DB and clear browser authentication cookies."""
-    _ = current_user  # Ensures valid authenticated session + CSRF verification
+    """Revoke the current JWT jti in MongoDB and clear browser authentication cookies."""
+    _ = current_user
     _token, payload, _used_cookie = extract_token_and_payload(request)
-    revoke_token(db, payload)
+    await revoke_token(mongo_db, payload)
     _clear_auth_cookies(response)
     return LogoutResponse(
         success=True,

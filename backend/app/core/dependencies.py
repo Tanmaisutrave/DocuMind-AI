@@ -1,16 +1,15 @@
-"""FastAPI authentication dependencies resolving verified user identity."""
+"""FastAPI authentication dependencies resolving verified MongoDB user identity."""
 
 from fastapi import Depends, Request, status
 import jwt
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.asynchronous.database import AsyncDatabase
 
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.core.security import constant_time_equals, decode_access_token
-from app.database.connection import get_db
-from app.models.user import User
-from app.services.auth_service import is_token_revoked
+from app.database.mongo import get_mongo_database
+from app.schemas.auth import AuthenticatedUser
+from app.services.auth_service import get_user_doc_by_id, is_token_revoked, to_auth_user
 
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -75,11 +74,11 @@ def extract_token_and_payload(request: Request) -> tuple[str, dict, bool]:
     return token, payload, used_cookie
 
 
-def get_current_user(
+async def get_current_user(
     request: Request,
-    db: Session = Depends(get_db),
-) -> User:
-    """Resolve and validate the currently authenticated User from JWT."""
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
+) -> AuthenticatedUser:
+    """Resolve and validate the currently authenticated user strictly from MongoDB."""
     _token, payload, _used_cookie = extract_token_and_payload(request)
     user_id = str(payload.get("sub") or "").strip()
     jti = payload.get("jti")
@@ -91,32 +90,32 @@ def get_current_user(
             code="invalid_token",
         )
 
-    if is_token_revoked(db, jti):
+    if await is_token_revoked(mongo_db, jti):
         raise AppException(
             message="This session has been logged out. Please sign in again.",
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="token_revoked",
         )
 
-    user = db.execute(select(User).where(User.id == user_id)).scalar_one_or_none()
-    if user is None:
+    user_doc = await get_user_doc_by_id(mongo_db, user_id)
+    if user_doc is None:
         raise AppException(
             message="Authenticated user account no longer exists.",
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="user_not_found",
         )
-    if not user.is_active:
+    if not bool(user_doc.get("is_active", True)):
         raise AppException(
             message="User account is inactive.",
             status_code=status.HTTP_403_FORBIDDEN,
             code="inactive_user",
         )
 
-    return user
+    return to_auth_user(user_doc)
 
 
-def get_current_owner_id(
-    current_user: User = Depends(get_current_user),
+async def get_current_owner_id(
+    current_user: AuthenticatedUser = Depends(get_current_user),
 ) -> str:
-    """Return the authenticated user's ID as the authoritative owner_id."""
+    """Return the authenticated MongoDB user's UUID as the authoritative owner_id."""
     return current_user.id

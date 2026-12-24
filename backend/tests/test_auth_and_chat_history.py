@@ -16,6 +16,8 @@ from app.core.config import settings
 from app.core.security import create_access_token
 from app.database.base import Base
 from app.database.connection import get_db
+from app.database.indexes import REVOKED_TOKENS_COLLECTION, USERS_COLLECTION
+from app.database.mongo import get_mongo_database
 from app.main import create_application
 from app.models.chat import ChatMessage, ChatSession
 from app.models.document import Document, DocumentChunk, DocumentPage
@@ -24,6 +26,7 @@ from app.services.auth_service import reset_login_rate_limits
 from app.services.embedding_service import EmbeddingService
 from app.services.indexing_service import index_document
 from app.services.rag_service import RagService
+from tests.mongo_test_doubles import InMemoryAsyncMongoDatabase
 
 
 class DeterministicAuthEmbedder:
@@ -113,12 +116,16 @@ def auth_env(
         chat_client=MockAuthChatClient(_latest_chunk_ids),
     )
 
+    fake_mongo = InMemoryAsyncMongoDatabase()
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_mongo_database] = lambda: fake_mongo
     app.dependency_overrides[get_rag_service] = lambda: rag
 
     with TestClient(app) as client:
-        yield client, db, upload_dir, faiss_dir
+        yield client, db, upload_dir, faiss_dir, fake_mongo
 
     app.dependency_overrides.clear()
     db.close()
@@ -186,10 +193,10 @@ def _seed_user_indexed_doc(
 
 
 def test_registration_duplicate_email_hashing_and_login(
-    auth_env: tuple[TestClient, Session, Path, Path],
+    auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Tests registration, Argon2 password hashing, duplicate rejection, and login errors."""
-    client, db, _, _ = auth_env
+    client, db, _, _, fake_mongo = auth_env
 
     reg = client.post(
         "/api/v1/auth/register",
@@ -206,9 +213,18 @@ def test_registration_duplicate_email_hashing_and_login(
     assert "hashed_password" not in user_data
     assert "password" not in user_data
 
+    import asyncio
+
+    mongo_user = asyncio.run(
+        fake_mongo[USERS_COLLECTION].find_one({"email": "alice.smith@example.com"})
+    )
+    assert mongo_user is not None
+    assert mongo_user["hashed_password"] != "MySecurePassword123!"
+    assert mongo_user["hashed_password"].startswith("$argon2")
+
     db_user = db.execute(select(User).where(User.email == "alice.smith@example.com")).scalar_one()
-    assert db_user.hashed_password != "MySecurePassword123!"
-    assert db_user.hashed_password.startswith("$argon2")
+    assert db_user.id == mongo_user["_id"]
+    assert db_user.hashed_password == mongo_user["hashed_password"]
 
     # Duplicate email (case-insensitive) -> 409
     dup = client.post(
@@ -244,10 +260,10 @@ def test_registration_duplicate_email_hashing_and_login(
 
 
 def test_jwt_validation_expiration_logout_revocation_and_csrf(
-    auth_env: tuple[TestClient, Session, Path, Path],
+    auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Rejects unauthenticated, invalid, expired, and logged-out tokens; enforces CSRF on cookies."""
-    client, _db, _, _ = auth_env
+    client, _db, _, _, fake_mongo = auth_env
     user, token = _register_and_login(client, "Bob Tester", "bob@example.com")
 
     # Protected endpoints fail when unauthenticated (clear cookies from login response first)
@@ -280,9 +296,10 @@ def test_jwt_validation_expiration_logout_revocation_and_csrf(
     assert r_me.status_code == 200
     assert r_me.json()["email"] == "bob@example.com"
 
-    # Logout revokes jti so the token cannot be reused
+    # Logout revokes jti in MongoDB so the token cannot be reused
     r_logout = client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {token}"})
     assert r_logout.status_code == 200
+    assert len(fake_mongo[REVOKED_TOKENS_COLLECTION].docs) == 1
 
     r_reused = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert r_reused.status_code == 401
@@ -307,10 +324,10 @@ def test_jwt_validation_expiration_logout_revocation_and_csrf(
 
 
 def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
-    auth_env: tuple[TestClient, Session, Path, Path],
+    auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Enforces user isolation across documents, FAISS, RAG, and persistent chat history."""
-    client, db, upload_dir, faiss_dir = auth_env
+    client, db, upload_dir, faiss_dir, _fake_mongo = auth_env
     alice, alice_token = _register_and_login(client, "Alice Owner", "alice@domain.com")
     client.cookies.clear()
     bob, bob_token = _register_and_login(client, "Bob Other", "bob@domain.com")

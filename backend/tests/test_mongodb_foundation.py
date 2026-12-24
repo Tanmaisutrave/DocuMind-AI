@@ -439,11 +439,13 @@ def test_live_mongodb_lifecycle_indexes_and_uniqueness_if_available(
     """Exercise real AsyncMongoClient, ping, ensure_indexes, unique & TTL enforcement when live DB exists."""
     candidate_uri = os.environ.get("TEST_MONGODB_URI", "mongodb://127.0.0.1:27017")
 
+    probe_timeout = 5000 if "TEST_MONGODB_URI" in os.environ else 500
+
     async def _probe_live() -> bool:
         probe_client = AsyncMongoClient(
             candidate_uri,
-            connectTimeoutMS=500,
-            serverSelectionTimeoutMS=500,
+            connectTimeoutMS=probe_timeout,
+            serverSelectionTimeoutMS=probe_timeout,
         )
         try:
             await probe_client.admin.command("ping")
@@ -461,8 +463,8 @@ def test_live_mongodb_lifecycle_indexes_and_uniqueness_if_available(
     temp_db_name = f"documind_m1_test_{uuid4().hex[:12]}"
     monkeypatch.setattr(settings, "MONGODB_URI", candidate_uri)
     monkeypatch.setattr(settings, "MONGODB_DB_NAME", temp_db_name)
-    monkeypatch.setattr(settings, "MONGODB_CONNECT_TIMEOUT_MS", 2000)
-    monkeypatch.setattr(settings, "MONGODB_SERVER_SELECTION_TIMEOUT_MS", 2000)
+    monkeypatch.setattr(settings, "MONGODB_CONNECT_TIMEOUT_MS", 5000)
+    monkeypatch.setattr(settings, "MONGODB_SERVER_SELECTION_TIMEOUT_MS", 5000)
 
     try:
         app = create_application()

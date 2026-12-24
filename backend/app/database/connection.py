@@ -1,7 +1,9 @@
 """Lazy MySQL SQLAlchemy engine and session management."""
 
 from collections.abc import Generator
+import inspect
 
+from fastapi import Request
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -62,6 +64,34 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def get_optional_mysql_db(request: Request) -> Generator[Session | None, None, None]:
+    """Yield a transitional MySQL Session when configured or overridden, else None.
+
+    Used strictly for transitional MySQL foreign-key compatibility (M2-M4) and runs
+    in FastAPI's worker threadpool because this dependency is synchronous.
+    """
+    override = request.app.dependency_overrides.get(get_db)
+    if override is not None:
+        result = override()
+        if inspect.isgenerator(result):
+            try:
+                yield next(result)
+            finally:
+                try:
+                    next(result)
+                except StopIteration:
+                    pass
+            return
+        yield result
+        return
+
+    if not settings.is_database_configured:
+        yield None
+        return
+
+    yield from get_db()
 
 
 def check_database_status(probe_connection: bool = False) -> str:

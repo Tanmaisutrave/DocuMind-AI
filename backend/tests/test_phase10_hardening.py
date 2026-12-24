@@ -17,12 +17,14 @@ from app.core.config import Settings, settings
 from app.core.exceptions import AppException
 from app.database.base import Base
 from app.database.connection import get_db
+from app.database.mongo import get_mongo_database
 from app.main import create_application
 from app.models.document import DocumentChunk
 from app.services.auth_service import reset_login_rate_limits
 from app.services.embedding_service import EmbeddingService
 from app.services.rag_service import RagService
 from app.services.vector_service import add_vectors_to_index, load_owner_index, search_owner_index
+from tests.mongo_test_doubles import InMemoryAsyncMongoDatabase
 from tests.test_documents_upload import _build_sample_pdf_bytes
 
 
@@ -266,8 +268,12 @@ def test_complete_20_step_authenticated_user_journey(
         lambda *a, **kw: embedder,
     )
 
+    fake_mongo = InMemoryAsyncMongoDatabase()
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_mongo_database] = lambda: fake_mongo
     app.dependency_overrides[get_rag_service] = lambda: rag
     app.dependency_overrides[get_intelligence_chat_client] = lambda: chat_double
 

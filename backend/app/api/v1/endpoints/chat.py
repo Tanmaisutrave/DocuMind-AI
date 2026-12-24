@@ -1,10 +1,13 @@
 """Authenticated RAG chat and persistent chat history endpoints."""
 
 from fastapi import APIRouter, Depends, Query, status
+from pymongo.asynchronous.database import AsyncDatabase
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.dependencies import get_current_owner_id
 from app.database.connection import get_db
+from app.database.mongo import get_mongo_database
 from app.schemas.chat import (
     ChatAskAllRequest,
     ChatAskRequest,
@@ -19,6 +22,7 @@ from app.schemas.chat import (
     ChatSessionSummary,
     CitationItem,
 )
+from app.services.auth_service import ensure_mysql_mirror_for_user
 from app.services.chat_history_service import (
     create_chat_session,
     delete_chat_session,
@@ -111,11 +115,13 @@ async def ask_all_documents(
 async def create_session_endpoint(
     payload: ChatSessionCreateRequest | None = None,
     db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionSummary:
-    """Create a chat session owned by the authenticated user."""
+    """Ensure MySQL user mirror exists (M2-M4 compatibility), then create a chat session."""
+    await ensure_mysql_mirror_for_user(mongo_db=mongo_db, mysql_db=db, user_id=owner_id)
     title = payload.title if payload is not None else None
-    return create_chat_session(db=db, owner_id=owner_id, title=title)
+    return await run_in_threadpool(create_chat_session, db=db, owner_id=owner_id, title=title)
 
 
 @router.get(
