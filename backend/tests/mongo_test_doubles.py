@@ -6,12 +6,18 @@ without using SQLite as a MongoDB substitute.
 """
 
 from copy import deepcopy
+import re
 from typing import Any
 
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from app.database.indexes import REVOKED_TOKENS_COLLECTION, USERS_COLLECTION
+from app.database.indexes import (
+    DOCUMENT_PAGES_COLLECTION,
+    DOCUMENTS_COLLECTION,
+    REVOKED_TOKENS_COLLECTION,
+    USERS_COLLECTION,
+)
 
 
 class _DeleteResult:
@@ -24,6 +30,11 @@ class _InsertOneResult:
         self.inserted_id = inserted_id
 
 
+class _InsertManyResult:
+    def __init__(self, inserted_ids: list[Any]) -> None:
+        self.inserted_ids = inserted_ids
+
+
 class _UpdateResult:
     def __init__(self, matched_count: int, modified_count: int) -> None:
         self.matched_count = matched_count
@@ -32,31 +43,90 @@ class _UpdateResult:
 
 def _matches_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
     for key, val in flt.items():
-        if isinstance(val, dict) and "$ne" in val:
-            if doc.get(key) == val["$ne"]:
+        if isinstance(val, dict):
+            if "$ne" in val and doc.get(key) == val["$ne"]:
                 return False
+            if "$in" in val and doc.get(key) not in val["$in"]:
+                return False
+            if "$regex" in val:
+                flags = re.IGNORECASE if "i" in str(val.get("$options", "")) else 0
+                if not re.search(str(val["$regex"]), str(doc.get(key, "")), flags):
+                    return False
         elif doc.get(key) != val:
             return False
     return True
 
 
-class InMemoryAsyncCollection:
-    """Async collection double enforcing unique constraints like MongoDB."""
+class _InMemoryAsyncCursor:
+    """Async cursor double supporting sort, skip, limit, and to_list."""
 
-    def __init__(self, name: str, unique_fields: tuple[str, ...] = ()) -> None:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+        self._sorts: list[tuple[str, int]] = []
+        self._skip = 0
+        self._limit: int | None = None
+
+    def sort(self, key_or_list: str | list[tuple[str, int]], direction: int = 1):
+        if isinstance(key_or_list, list):
+            self._sorts = list(key_or_list)
+        else:
+            self._sorts = [(key_or_list, direction)]
+        return self
+
+    def skip(self, count: int):
+        self._skip = max(0, count)
+        return self
+
+    def limit(self, count: int):
+        self._limit = count if count > 0 else None
+        return self
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        result = [deepcopy(d) for d in self._docs]
+        for field, direction in reversed(self._sorts):
+            result.sort(
+                key=lambda item: item.get(field),
+                reverse=(direction < 0),
+            )
+        if self._skip:
+            result = result[self._skip :]
+        cap = self._limit if self._limit is not None else length
+        if cap is not None:
+            result = result[:cap]
+        return result
+
+
+class InMemoryAsyncCollection:
+    """Async collection double enforcing single and compound unique constraints like MongoDB."""
+
+    def __init__(
+        self,
+        name: str,
+        unique_fields: tuple[str | tuple[str, ...], ...] = (),
+    ) -> None:
         self.name = name
         self.unique_fields = unique_fields
         self.docs: list[dict[str, Any]] = []
         self.fail_on_next_op: Exception | None = None
         self.fail_on_delete: Exception | None = None
+        self.fail_on_insert_many: Exception | None = None
         self.always_fail_with: Exception | None = None
 
-    def _maybe_fail(self, is_delete: bool = False) -> None:
+    def _maybe_fail(
+        self,
+        *,
+        is_delete: bool = False,
+        is_insert_many: bool = False,
+    ) -> None:
         if self.always_fail_with is not None:
             raise self.always_fail_with
         if is_delete and self.fail_on_delete is not None:
             exc = self.fail_on_delete
             self.fail_on_delete = None
+            raise exc
+        if is_insert_many and self.fail_on_insert_many is not None:
+            exc = self.fail_on_insert_many
+            self.fail_on_insert_many = None
             raise exc
         if self.fail_on_next_op is not None:
             exc = self.fail_on_next_op
@@ -69,9 +139,12 @@ class InMemoryAsyncCollection:
                 continue
             if candidate.get("_id") is not None and existing.get("_id") == candidate.get("_id"):
                 raise DuplicateKeyError("E11000 duplicate key error on _id")
-            for field in self.unique_fields:
-                if field in candidate and existing.get(field) == candidate.get(field):
-                    raise DuplicateKeyError(f"E11000 duplicate key error on {field}")
+            for spec in self.unique_fields:
+                if isinstance(spec, tuple):
+                    if all(k in candidate and k in existing and existing[k] == candidate[k] for k in spec):
+                        raise DuplicateKeyError(f"E11000 duplicate key error on {spec}")
+                elif spec in candidate and existing.get(spec) == candidate.get(spec):
+                    raise DuplicateKeyError(f"E11000 duplicate key error on {spec}")
 
     async def find_one(
         self,
@@ -89,6 +162,24 @@ class InMemoryAsyncCollection:
                 return copied
         return None
 
+    def find(
+        self,
+        flt: dict[str, Any] | None = None,
+        projection: dict[str, int] | None = None,
+    ) -> _InMemoryAsyncCursor:
+        self._maybe_fail()
+        matched: list[dict[str, Any]] = []
+        active_flt = flt or {}
+        for doc in self.docs:
+            if _matches_filter(doc, active_flt):
+                copied = deepcopy(doc)
+                if projection:
+                    keys = {k for k, v in projection.items() if v}
+                    keys.add("_id")
+                    copied = {k: v for k, v in copied.items() if k in keys}
+                matched.append(copied)
+        return _InMemoryAsyncCursor(matched)
+
     async def insert_one(self, document: dict[str, Any]) -> _InsertOneResult:
         self._maybe_fail()
         stored = deepcopy(document)
@@ -97,6 +188,23 @@ class InMemoryAsyncCollection:
         self._check_uniques(stored)
         self.docs.append(stored)
         return _InsertOneResult(stored["_id"])
+
+    async def insert_many(
+        self,
+        documents: list[dict[str, Any]],
+        ordered: bool = True,
+    ) -> _InsertManyResult:
+        _ = ordered
+        self._maybe_fail(is_insert_many=True)
+        inserted_ids: list[Any] = []
+        for item in documents:
+            stored = deepcopy(item)
+            if "_id" not in stored:
+                stored["_id"] = f"oid-{len(self.docs) + 1}"
+            self._check_uniques(stored)
+            self.docs.append(stored)
+            inserted_ids.append(stored["_id"])
+        return _InsertManyResult(inserted_ids)
 
     async def find_one_and_update(
         self,
@@ -136,6 +244,18 @@ class InMemoryAsyncCollection:
                 return _DeleteResult(1)
         return _DeleteResult(0)
 
+    async def delete_many(self, flt: dict[str, Any]) -> _DeleteResult:
+        self._maybe_fail(is_delete=True)
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        for doc in self.docs:
+            if _matches_filter(doc, flt):
+                removed += 1
+            else:
+                kept.append(doc)
+        self.docs = kept
+        return _DeleteResult(removed)
+
     async def count_documents(self, flt: dict[str, Any] | None = None) -> int:
         self._maybe_fail()
         if not flt:
@@ -144,14 +264,25 @@ class InMemoryAsyncCollection:
 
 
 class InMemoryAsyncMongoDatabase:
-    """AsyncDatabase double holding `users` and `revoked_tokens` with unique constraints."""
+    """AsyncDatabase double holding MongoDB collections with unique constraints."""
 
     def __init__(self) -> None:
         self.collections: dict[str, InMemoryAsyncCollection] = {
-            USERS_COLLECTION: InMemoryAsyncCollection(USERS_COLLECTION, unique_fields=("email",)),
+            USERS_COLLECTION: InMemoryAsyncCollection(
+                USERS_COLLECTION,
+                unique_fields=("email",),
+            ),
             REVOKED_TOKENS_COLLECTION: InMemoryAsyncCollection(
                 REVOKED_TOKENS_COLLECTION,
                 unique_fields=("jti",),
+            ),
+            DOCUMENTS_COLLECTION: InMemoryAsyncCollection(
+                DOCUMENTS_COLLECTION,
+                unique_fields=("stored_filename",),
+            ),
+            DOCUMENT_PAGES_COLLECTION: InMemoryAsyncCollection(
+                DOCUMENT_PAGES_COLLECTION,
+                unique_fields=(("document_id", "page_number"),),
             ),
         }
 
@@ -173,3 +304,4 @@ class InMemoryAsyncMongoDatabase:
             coll.always_fail_with = None
             coll.fail_on_next_op = None
             coll.fail_on_delete = None
+            coll.fail_on_insert_many = None

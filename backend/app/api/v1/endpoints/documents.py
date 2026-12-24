@@ -1,11 +1,14 @@
-"""Document upload, indexing, search, intelligence, streaming, and deletion endpoints."""
+"""Document upload, listing, detail, streaming, deletion (MongoDB) & M4-M6 AI/indexing endpoints."""
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from pymongo.asynchronous.database import AsyncDatabase
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.dependencies import get_current_owner_id
-from app.database.connection import get_db
+from app.database.connection import get_db, get_optional_mysql_db
+from app.database.mongo import get_mongo_database, resolve_optional_mongo_database
 from app.schemas.document import (
     DocumentDeleteResponse,
     DocumentDetailResponse,
@@ -38,6 +41,10 @@ from app.services.document_service import (
 )
 from app.services.indexing_service import index_document, semantic_search_documents
 from app.services.insights_service import extract_document_insights
+from app.services.mysql_document_compat import (
+    ensure_mysql_documents_for_legacy_services,
+    sync_mongo_document_indexing_status,
+)
 from app.services.rag_service import ChatModelClient
 from app.services.suggested_questions_service import generate_suggested_questions
 from app.services.summary_service import summarize_document
@@ -62,15 +69,17 @@ async def upload_document(
         default=True,
         description="Automatically chunk and index into FAISS when Gemini API key is configured.",
     ),
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
+    mysql_db: Session | None = Depends(get_optional_mysql_db),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentUploadResponse:
-    """Validate, store, extract text/pages with PyPDF, and save metadata to MySQL."""
+    """Validate, store, extract text/pages with PyPDF, and persist metadata to MongoDB."""
     document = await upload_and_process_document(
-        db=db,
+        mongo_db=mongo_db,
         upload_file=file,
         owner_id=owner_id,
         auto_index=auto_index,
+        mysql_db=mysql_db,
     )
     return DocumentUploadResponse(
         success=True,
@@ -86,12 +95,21 @@ async def upload_document(
 )
 async def compare_uploaded_documents(
     payload: DocumentCompareRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> DocumentCompareResponse:
     """Retrieve passages via FAISS across selected documents and synthesize a cited comparison."""
-    return compare_documents(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=payload.document_ids,
+        owner_id=owner_id,
+    )
+    return await run_in_threadpool(
+        compare_documents,
         db=db,
         document_ids=payload.document_ids,
         comparison_question=payload.comparison_question,
@@ -112,7 +130,8 @@ async def search_documents(
     owner_id: str = Depends(get_current_owner_id),
 ) -> SemanticSearchResponse:
     """Query FAISS vector storage and return ranked passages with PDF page provenance."""
-    model_name, matches = semantic_search_documents(
+    model_name, matches = await run_in_threadpool(
+        semantic_search_documents,
         db=db,
         query=payload.query,
         owner_id=owner_id,
@@ -145,6 +164,7 @@ async def search_documents(
 )
 async def index_uploaded_document(
     document_id: str,
+    request: Request,
     force_reindex: bool = Query(
         default=False,
         description="Re-generate embeddings even if matching chunks are already indexed.",
@@ -153,12 +173,27 @@ async def index_uploaded_document(
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentIndexResponse:
     """Split extracted PDF pages into chunks, generate Gemini embeddings, and update FAISS."""
-    result = index_document(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=[document_id],
+        owner_id=owner_id,
+    )
+    result = await run_in_threadpool(
+        index_document,
         db=db,
         document_id=document_id,
         owner_id=owner_id,
         force_reindex=force_reindex,
     )
+    if mongo_db is not None:
+        await sync_mongo_document_indexing_status(
+            mongo_db=mongo_db,
+            mysql_db=db,
+            document_id=document_id,
+            owner_id=owner_id,
+        )
     msg = (
         "Document already indexed with current model and content; skipped repeated embedding."
         if result.skipped_repeated_embedding
@@ -183,12 +218,21 @@ async def index_uploaded_document(
 async def create_document_summary(
     document_id: str,
     payload: SummaryRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> SummaryResponse:
     """Generate a brief, detailed, or executive summary from stored document pages."""
-    return summarize_document(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=[document_id],
+        owner_id=owner_id,
+    )
+    return await run_in_threadpool(
+        summarize_document,
         db=db,
         document_id=document_id,
         summary_type=payload.summary_type,
@@ -206,12 +250,21 @@ async def create_document_summary(
 async def create_document_insights(
     document_id: str,
     payload: InsightsRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> InsightsResponse:
     """Extract topics, keywords, findings with page provenance, entities, and conclusions."""
-    return extract_document_insights(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=[document_id],
+        owner_id=owner_id,
+    )
+    return await run_in_threadpool(
+        extract_document_insights,
         db=db,
         document_id=document_id,
         regenerate=payload.regenerate,
@@ -228,12 +281,21 @@ async def create_document_insights(
 async def create_suggested_questions(
     document_id: str,
     payload: SuggestedQuestionsRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> SuggestedQuestionsResponse:
     """Generate 5-10 categorized, non-duplicate questions answerable from the PDF."""
-    return generate_suggested_questions(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=[document_id],
+        owner_id=owner_id,
+    )
+    return await run_in_threadpool(
+        generate_suggested_questions,
         db=db,
         document_id=document_id,
         regenerate=payload.regenerate,
@@ -256,12 +318,12 @@ async def get_documents(
     ),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentListResponse:
-    """Return uploaded documents ordered by newest first."""
-    items, total = list_documents(
-        db=db,
+    """Return uploaded documents from MongoDB ordered by newest first."""
+    items, total = await list_documents(
+        mongo_db=mongo_db,
         owner_id=owner_id,
         search=search,
         status_filter=processing_status,
@@ -283,18 +345,18 @@ async def get_documents(
 )
 async def get_document_detail(
     document_id: str,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentDetailResponse:
-    """Return metadata and preserved 1-indexed page text for a document."""
-    document = get_document_with_pages(
-        db=db,
+    """Return metadata and preserved 1-indexed page text from MongoDB."""
+    document, pages = await get_document_with_pages(
+        mongo_db=mongo_db,
         document_id=document_id,
         owner_id=owner_id,
     )
     return DocumentDetailResponse(
         document=DocumentSummaryItem.model_validate(document),
-        pages=[DocumentPageItem.model_validate(page) for page in document.pages],
+        pages=[DocumentPageItem.model_validate(page) for page in pages],
     )
 
 
@@ -304,12 +366,12 @@ async def get_document_detail(
 )
 async def stream_document_file(
     document_id: str,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> FileResponse:
-    """Serve the stored PDF file safely with sanitized download filename."""
-    document, file_path = get_document_file_path(
-        db=db,
+    """Serve the stored PDF file safely with sanitized inline filename."""
+    document, file_path = await get_document_file_path(
+        mongo_db=mongo_db,
         document_id=document_id,
         owner_id=owner_id,
     )
@@ -328,14 +390,16 @@ async def stream_document_file(
 )
 async def remove_document(
     document_id: str,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
+    mysql_db: Session | None = Depends(get_optional_mysql_db),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentDeleteResponse:
-    """Delete document metadata, extracted pages, FAISS vectors, and the stored PDF file."""
-    deleted_id, removed_vectors = delete_document_by_id(
-        db=db,
+    """Delete MongoDB document metadata, pages, legacy chunks/FAISS vectors, and stored PDF."""
+    deleted_id, removed_vectors = await delete_document_by_id(
+        mongo_db=mongo_db,
         document_id=document_id,
         owner_id=owner_id,
+        mysql_db=mysql_db,
     )
     return DocumentDeleteResponse(
         success=True,

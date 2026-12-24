@@ -7,14 +7,12 @@ import tempfile
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
 from app.core.dependencies import get_current_owner_id
-from app.database.base import Base
-from app.database.connection import get_db
+from app.database.mongo import get_mongo_database
 from app.main import create_application
+from tests.mongo_test_doubles import InMemoryAsyncMongoDatabase
 
 
 def _build_sample_pdf_bytes(
@@ -102,8 +100,7 @@ def doc_client(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[tuple[TestClient, Path], None, None]:
-    """Provide a TestClient backed by an isolated test DB and persistent upload folder."""
-    db_file = tmp_path / "test_documents.db"
+    """Provide a TestClient backed by an isolated MongoDB double and persistent upload folder."""
     upload_dir = tmp_path / "persistent_uploads"
     faiss_dir = tmp_path / "persistent_faiss"
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -112,30 +109,18 @@ def doc_client(
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+    monkeypatch.setattr(settings, "DATABASE_URL", "")
 
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
-    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
-
-    def override_get_db() -> Generator[Session, None, None]:
-        db = TestingSessionLocal()
-        try:
-            yield db
-        finally:
-            db.close()
-
+    fake_mongo = InMemoryAsyncMongoDatabase()
     app = create_application()
-    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_mongo_database] = lambda: fake_mongo
     app.dependency_overrides[get_current_owner_id] = lambda: "test-user-docs"
 
     with TestClient(app) as client:
         yield client, upload_dir
 
     app.dependency_overrides.clear()
-    engine.dispose()
 
 
 def test_upload_extract_list_detail_stream_and_delete_pdf(

@@ -18,9 +18,9 @@ from app.database.connection import get_db
 from app.main import create_application
 from app.models.document import Document, DocumentPage
 from app.models.intelligence import DocumentInsight, DocumentSummary, SuggestedQuestion
-from app.services.document_service import delete_document_by_id
 from app.services.embedding_service import EmbeddingService
 from app.services.indexing_service import index_document
+from app.services.mysql_document_compat import delete_mysql_document_by_id
 from app.services.summary_service import summarize_document
 
 
@@ -568,7 +568,7 @@ def test_cross_owner_missing_unreadable_validation_and_cascade_delete(
         ).status_code == 422
 
     # Cascading deletion removes all summaries, insights, and suggested questions for alpha_doc
-    delete_document_by_id(db, alpha_doc.id, owner_id="user_alpha")
+    delete_mysql_document_by_id(db, alpha_doc.id, owner_id="user_alpha")
     assert db.execute(select(DocumentSummary).where(DocumentSummary.document_id == alpha_doc.id)).scalars().all() == []
     assert db.execute(select(DocumentInsight).where(DocumentInsight.document_id == alpha_doc.id)).scalars().all() == []
     assert db.execute(select(SuggestedQuestion).where(SuggestedQuestion.document_id == alpha_doc.id)).scalars().all() == []

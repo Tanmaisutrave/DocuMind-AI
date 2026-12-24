@@ -33,6 +33,26 @@ class DocumentSummaryItem(BaseModel):
     updated_at: datetime
 
 
+class DocumentRecord(DocumentSummaryItem):
+    """Full authoritative MongoDB document metadata including stored file path."""
+
+    stored_filename: str
+    file_path: str
+
+
+class DocumentPageRecord(BaseModel):
+    """Authoritative MongoDB document page record."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    document_id: str
+    owner_id: str
+    page_number: int
+    content: str
+    char_count: int
+
+
 class DocumentUploadResponse(BaseModel):
     """Response payload returned after uploading and processing a PDF."""
 

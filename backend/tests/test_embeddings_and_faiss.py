@@ -12,9 +12,9 @@ from app.core.exceptions import AppException
 from app.database.base import Base
 from app.models.document import Document, DocumentChunk, DocumentPage
 from app.services.chunking_service import ChunkInputPage, split_pages_into_chunks
-from app.services.document_service import delete_document_by_id
 from app.services.embedding_service import EmbeddingService
 from app.services.indexing_service import index_document, semantic_search_documents
+from app.services.mysql_document_compat import delete_mysql_document_by_id
 from app.services.vector_service import load_owner_index
 
 
@@ -374,7 +374,7 @@ def test_delete_document_cleans_mysql_and_faiss_vectors(
     loaded_before, _ = load_owner_index("default")
     assert loaded_before is not None and loaded_before.ntotal == 3
 
-    deleted_id, removed_vectors = delete_document_by_id(db, doc1.id)
+    deleted_id, removed_vectors = delete_mysql_document_by_id(db, doc1.id)
     assert deleted_id == doc1.id
     assert removed_vectors == 2
 
