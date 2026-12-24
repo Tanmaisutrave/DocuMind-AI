@@ -3,21 +3,28 @@
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api.v1.endpoints.health import build_health_payload
+from app.api.v1.endpoints.health import (
+    build_health_payload_async,
+    build_readiness_response,
+)
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.database.connection import reset_database_state
-from app.schemas.common import HealthResponse, RootResponse
+from app.database.mongo import shutdown_mongo, startup_mongo
+from app.schemas.common import HealthResponse, ReadinessResponse, RootResponse
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Manage application startup and shutdown without requiring a live DB connection."""
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Manage MongoDB startup/index init and shutdown cleanup alongside MySQL engine reset."""
+    await startup_mongo(app)
     yield
+    await shutdown_mongo(app)
     reset_database_state()
 
 
@@ -69,9 +76,22 @@ def create_application() -> FastAPI:
         tags=["Health"],
         summary="Root health check",
     )
-    async def root_health_check(probe_db: bool = False) -> HealthResponse:
-        """Expose a root-level health endpoint alongside the versioned endpoint."""
-        return build_health_payload(probe_db=probe_db)
+    async def root_health_check(
+        request: Request,
+        probe_db: bool = False,
+    ) -> HealthResponse:
+        """Expose a root-level liveness/health endpoint alongside the versioned endpoint."""
+        return await build_health_payload_async(request, probe_db=probe_db)
+
+    @app.get(
+        "/ready",
+        response_model=ReadinessResponse,
+        tags=["Health"],
+        summary="Root readiness check",
+    )
+    async def root_readiness_check(request: Request) -> JSONResponse:
+        """Expose a root-level readiness endpoint requiring live MongoDB and ready indexes."""
+        return await build_readiness_response(request)
 
     app.include_router(api_router, prefix=settings.API_V1_PREFIX)
     return app

@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -82,6 +83,32 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "validation_error",
                 "Request validation failed.",
                 exc.errors(),
+            ),
+        )
+
+    @app.exception_handler(DuplicateKeyError)
+    async def handle_mongo_duplicate_key_exception(
+        _request: Request,
+        _exc: DuplicateKeyError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=_error_payload(
+                "duplicate_resource",
+                "A conflicting resource already exists.",
+            ),
+        )
+
+    @app.exception_handler(PyMongoError)
+    async def handle_pymongo_exception(
+        _request: Request,
+        _exc: PyMongoError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=_error_payload(
+                "database_unavailable",
+                "Database service is temporarily unavailable.",
             ),
         )
 

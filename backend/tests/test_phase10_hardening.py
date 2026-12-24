@@ -184,6 +184,7 @@ def test_production_settings_enforce_secret_key_debug_false_and_mysql() -> None:
         DEBUG=False,
         SECRET_KEY="z" * 48,
         DATABASE_URL="mysql+pymysql://u:p@localhost:3306/documind_ai",
+        MONGODB_URI="mongodb://localhost:27017",
     )
     assert prod_cfg.SQL_ECHO is False
 

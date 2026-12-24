@@ -2,13 +2,16 @@
 
 from functools import lru_cache
 from pathlib import Path
+import re
 import secrets
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
+_INVALID_MONGO_DB_CHARS_RE = re.compile(r'[/\\. "$*<>:|?\x00-\x1f\x7f]')
 
 
 class Settings(BaseSettings):
@@ -19,6 +22,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # Application metadata
@@ -34,8 +38,14 @@ class Settings(BaseSettings):
     GEMINI_CHAT_MODEL: str = "gemini-3.6-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 
-    # MySQL database connection string
+    # MySQL database connection string (retained temporarily during M1->M7 migration)
     DATABASE_URL: str = ""
+
+    # Target MongoDB configuration (PyMongo Async API)
+    MONGODB_URI: str = ""
+    MONGODB_DB_NAME: str = "documind_ai"
+    MONGODB_CONNECT_TIMEOUT_MS: int = Field(default=5000, ge=100, le=60000)
+    MONGODB_SERVER_SELECTION_TIMEOUT_MS: int = Field(default=5000, ge=100, le=60000)
 
     # JWT & security configuration
     SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
@@ -100,9 +110,36 @@ class Settings(BaseSettings):
         """Strip trailing slashes from configured frontend origin."""
         return value.strip().rstrip("/")
 
+    @field_validator("MONGODB_URI")
+    @classmethod
+    def validate_mongodb_uri(cls, value: str) -> str:
+        """Validate MongoDB URI scheme and host structure without logging secrets."""
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if not cleaned.startswith(("mongodb://", "mongodb+srv://")):
+            raise ValueError(
+                "MONGODB_URI must use the 'mongodb://' or 'mongodb+srv://' scheme."
+            )
+        parsed = urlsplit(cleaned)
+        if not parsed.hostname:
+            raise ValueError("MONGODB_URI must specify a valid hostname.")
+        return cleaned
+
+    @field_validator("MONGODB_DB_NAME")
+    @classmethod
+    def validate_mongodb_db_name(cls, value: str) -> str:
+        """Validate MongoDB database name length and character restrictions."""
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 63:
+            raise ValueError("MONGODB_DB_NAME must be between 1 and 63 characters.")
+        if _INVALID_MONGO_DB_CHARS_RE.search(cleaned):
+            raise ValueError("MONGODB_DB_NAME contains invalid MongoDB database characters.")
+        return cleaned
+
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
-        """Enforce strict security and MySQL requirements in production."""
+        """Enforce strict security and database requirements in production."""
         if self.ENVIRONMENT == "production":
             if self.DEBUG:
                 raise ValueError("DEBUG must be false when ENVIRONMENT is 'production'.")
@@ -117,6 +154,10 @@ class Settings(BaseSettings):
             if not self.DATABASE_URL.strip() or self.DATABASE_URL.strip().lower().startswith("sqlite"):
                 raise ValueError(
                     "A valid MySQL DATABASE_URL must be configured in production (SQLite is disallowed)."
+                )
+            if not self.is_mongodb_configured:
+                raise ValueError(
+                    "A valid MONGODB_URI must be configured when ENVIRONMENT is 'production'."
                 )
         return self
 
@@ -134,6 +175,16 @@ class Settings(BaseSettings):
     def is_database_configured(self) -> bool:
         """Check whether a non-empty DATABASE_URL has been supplied."""
         return bool(self.DATABASE_URL and self.DATABASE_URL.strip())
+
+    @property
+    def is_mongodb_configured(self) -> bool:
+        """Check whether a non-placeholder MONGODB_URI has been supplied."""
+        uri = self.MONGODB_URI.strip()
+        if not uri:
+            return False
+        lowered = uri.lower()
+        placeholder_markers = ("<username>", "<password>", "your_mongodb", "replace_with")
+        return not any(marker in lowered for marker in placeholder_markers)
 
     @property
     def is_gemini_configured(self) -> bool:
