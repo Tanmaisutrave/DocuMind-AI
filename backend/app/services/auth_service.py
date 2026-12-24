@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import time
 
 from fastapi import status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -152,6 +152,9 @@ def revoke_token(db: Session, token_payload: dict) -> None:
     )
 
     try:
+        # Opportunistically purge expired revocation rows so table stays bounded
+        now_utc = datetime.now(timezone.utc)
+        db.execute(delete(RevokedToken).where(RevokedToken.expires_at < now_utc))
         db.add(
             RevokedToken(
                 jti=str(jti),

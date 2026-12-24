@@ -317,6 +317,7 @@ async def stream_document_file(
         path=str(file_path),
         media_type="application/pdf",
         filename=document.original_filename,
+        content_disposition_type="inline",
     )
 
 

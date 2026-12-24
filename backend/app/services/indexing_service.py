@@ -155,6 +155,8 @@ def index_document(
         exclude_document_id=document.id,
     )
 
+    new_chunk_ids: list[int] = []
+    faiss_updated = False
     try:
         vectors = embedder.embed_texts(
             [c.content for c in planned_chunks],
@@ -195,6 +197,7 @@ def index_document(
             chunk_ids=new_chunk_ids,
             embeddings=vectors,
         )
+        faiss_updated = True
 
         document.embedding_status = "indexed"
         document.embedding_model = active_model
@@ -213,10 +216,14 @@ def index_document(
         )
     except AppException as exc:
         db.rollback()
+        if faiss_updated and new_chunk_ids:
+            remove_vectors_from_index(document.owner_id, new_chunk_ids)
         _record_indexing_failure(db, document.id, str(exc.message))
         raise
     except SQLAlchemyError as exc:
         db.rollback()
+        if faiss_updated and new_chunk_ids:
+            remove_vectors_from_index(document.owner_id, new_chunk_ids)
         raise AppException(
             message="Failed to persist chunk metadata during indexing.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

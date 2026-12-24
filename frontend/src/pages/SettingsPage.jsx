@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
   Cpu,
   Monitor,
@@ -11,8 +12,8 @@ import {
 } from "lucide-react";
 import DashboardLayout from "../components/DashboardLayout";
 import { useTheme } from "../context/ThemeContext";
+import { useAuth } from "../context/AuthContext";
 import { healthApi } from "../api/endpoints";
-import { DEMO_USER } from "../data/demoData";
 
 const APPEARANCE_OPTIONS = [
   { id: "light", label: "Light", icon: Sun },
@@ -20,15 +21,38 @@ const APPEARANCE_OPTIONS = [
   { id: "system", label: "System", icon: Monitor },
 ];
 
+const PREFS_STORAGE_KEY = "documind_ui_prefs";
+
+function loadUiPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return { autoJumpCitations: true, defaultZoom: "100" };
+    const parsed = JSON.parse(raw);
+    return {
+      autoJumpCitations: parsed.autoJumpCitations !== false,
+      defaultZoom: ["85", "100", "115"].includes(String(parsed.defaultZoom))
+        ? String(parsed.defaultZoom)
+        : "100",
+    };
+  } catch {
+    return { autoJumpCitations: true, defaultZoom: "100" };
+  }
+}
+
 export default function SettingsPage() {
   const { theme, setTheme } = useTheme();
-  const [displayName, setDisplayName] = useState(DEMO_USER.name);
-  const [workspaceName, setWorkspaceName] = useState(DEMO_USER.workspace);
-  const [autoJumpCitations, setAutoJumpCitations] = useState(true);
-  const [defaultZoom, setDefaultZoom] = useState("100");
-  const [savedNotice, setSavedNotice] = useState(false);
+  const { user, updateProfile } = useAuth();
 
-  // Live backend health / Gemini integration status check
+  const initialPrefs = loadUiPrefs();
+  const [displayName, setDisplayName] = useState(user?.full_name || "");
+  const [autoJumpCitations, setAutoJumpCitations] = useState(
+    initialPrefs.autoJumpCitations
+  );
+  const [defaultZoom, setDefaultZoom] = useState(initialPrefs.defaultZoom);
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+
   const [backendStatus, setBackendStatus] = useState({
     loading: true,
     reachable: false,
@@ -38,10 +62,16 @@ export default function SettingsPage() {
     databaseStatus: "—",
   });
 
+  useEffect(() => {
+    if (user?.full_name) {
+      setDisplayName(user.full_name);
+    }
+  }, [user]);
+
   const checkBackendHealth = async () => {
     setBackendStatus((prev) => ({ ...prev, loading: true }));
     try {
-      const { data } = await healthApi.check(false);
+      const { data } = await healthApi.check(true);
       setBackendStatus({
         loading: false,
         reachable: true,
@@ -66,10 +96,28 @@ export default function SettingsPage() {
     checkBackendHealth();
   }, []);
 
-  const handleSave = (event) => {
+  const handleSave = async (event) => {
     event.preventDefault();
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 3000);
+    setErrorMsg("");
+    setSavedNotice(false);
+    setSaving(true);
+
+    try {
+      const trimmedName = displayName.trim();
+      if (trimmedName.length >= 2 && trimmedName !== user?.full_name) {
+        await updateProfile({ fullName: trimmedName });
+      }
+      localStorage.setItem(
+        PREFS_STORAGE_KEY,
+        JSON.stringify({ autoJumpCitations, defaultZoom })
+      );
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 3000);
+    } catch (err) {
+      setErrorMsg(err?.message || "Failed to save profile preferences.");
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -77,7 +125,7 @@ export default function SettingsPage() {
       <div>
         <h1 className="font-editorial text-3xl sm:text-4xl">Settings</h1>
         <p className="mt-1 text-sm text-[var(--text-secondary)]">
-          Manage profile preferences, theme settings, workspace behavior, and live Gemini status.
+          Manage profile preferences, theme settings, workspace behavior, and live system status.
         </p>
       </div>
 
@@ -87,7 +135,7 @@ export default function SettingsPage() {
           <section className="surface-card rounded-2xl p-6">
             <div className="flex items-center gap-2">
               <User className="h-5 w-5 text-[#C99B62]" aria-hidden="true" />
-              <h2 className="text-base font-bold">Profile Preferences</h2>
+              <h2 className="text-base font-bold">Account Preferences</h2>
             </div>
 
             <div className="mt-4 grid gap-4 sm:grid-cols-2">
@@ -109,17 +157,17 @@ export default function SettingsPage() {
 
               <div>
                 <label
-                  htmlFor="settings-workspace"
+                  htmlFor="settings-email"
                   className="mb-1.5 block text-xs font-semibold"
                 >
-                  Workspace Title
+                  Account Email
                 </label>
                 <input
-                  id="settings-workspace"
-                  type="text"
-                  value={workspaceName}
-                  onChange={(e) => setWorkspaceName(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3.5 py-2 text-sm focus:border-[#164E3D] focus:outline-none"
+                  id="settings-email"
+                  type="email"
+                  readOnly
+                  value={user?.email || ""}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)] px-3.5 py-2 text-sm text-[var(--text-secondary)]"
                 />
               </div>
             </div>
@@ -199,30 +247,41 @@ export default function SettingsPage() {
             </div>
           </section>
 
+          {errorMsg && (
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-300"
+            >
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
           <div className="flex items-center gap-3">
             <button
               type="submit"
-              className="rounded-full bg-[#164E3D] px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#113D30]"
+              disabled={saving}
+              className="rounded-full bg-[#164E3D] px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#113D30] disabled:opacity-55"
             >
-              Save Changes
+              {saving ? "Saving..." : "Save Changes"}
             </button>
 
             {savedNotice && (
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                UI preferences saved locally.
+                Settings saved.
               </span>
             )}
           </div>
         </div>
 
-        {/* Live Gemini Integration Status (Real API /health check) */}
+        {/* Live Gemini & MySQL Integration Status */}
         <div className="lg:col-span-5">
           <section className="surface-card rounded-2xl p-6">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Cpu className="h-5 w-5 text-[#C99B62]" aria-hidden="true" />
-                <h2 className="text-base font-bold">Gemini Integration Status</h2>
+                <h2 className="text-base font-bold">System &amp; Gemini Status</h2>
               </div>
               <button
                 type="button"
@@ -238,7 +297,7 @@ export default function SettingsPage() {
             </div>
 
             <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
-              Live status fetched from backend <code className="font-semibold">/api/v1/health</code>. API keys remain server-side only.
+              Live probe from backend <code className="font-semibold">/api/v1/health?probe_db=true</code>. API keys remain server-side only.
             </p>
 
             <div className="mt-5 space-y-3 text-xs">
@@ -285,7 +344,7 @@ export default function SettingsPage() {
               </div>
 
               <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-4 py-3">
-                <span className="font-semibold">Database Status</span>
+                <span className="font-semibold">MySQL Database</span>
                 <span className="font-mono text-[11px] text-[var(--text-secondary)]">
                   {backendStatus.databaseStatus}
                 </span>

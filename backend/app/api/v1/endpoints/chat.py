@@ -1,6 +1,6 @@
 """Authenticated RAG chat and persistent chat history endpoints."""
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_owner_id
@@ -124,12 +124,19 @@ async def create_session_endpoint(
     summary="List the current user's chat conversations",
 )
 async def list_sessions_endpoint(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionListResponse:
     """List authenticated user's chat sessions ordered by updated_at descending."""
-    items = list_chat_sessions(db=db, owner_id=owner_id)
-    return ChatSessionListResponse(items=items, total=len(items))
+    items, total = list_chat_sessions(
+        db=db,
+        owner_id=owner_id,
+        limit=limit,
+        offset=offset,
+    )
+    return ChatSessionListResponse(items=items, total=total)
 
 
 @router.get(

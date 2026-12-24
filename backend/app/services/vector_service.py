@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Sequence
 
 import faiss
@@ -15,6 +16,18 @@ from app.core.config import settings
 from app.core.exceptions import AppException
 
 _SAFE_OWNER_RE = re.compile(r"[^A-Za-z0-9_-]")
+_LOCKS_GUARD = threading.Lock()
+_OWNER_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_owner_lock(owner_id: str) -> threading.RLock:
+    key = _sanitize_owner_dir_name(owner_id)
+    with _LOCKS_GUARD:
+        lock = _OWNER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _OWNER_LOCKS[key] = lock
+        return lock
 
 
 @dataclass(frozen=True)
@@ -35,9 +48,20 @@ class FaissIndexMetadata:
 
 
 def _sanitize_owner_dir_name(owner_id: str) -> str:
-    cleaned = _SAFE_OWNER_RE.sub("_", (owner_id or "default").strip())
-    if not cleaned or cleaned in {".", ".."}:
-        return "default"
+    raw = (owner_id or "").strip()
+    if not raw:
+        raise AppException(
+            message="Owner identifier must not be empty.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="invalid_owner",
+        )
+    cleaned = _SAFE_OWNER_RE.sub("_", raw)
+    if not cleaned or cleaned in {".", ".."} or set(cleaned) == {"_"}:
+        raise AppException(
+            message="Invalid owner identifier.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="invalid_owner",
+        )
     return cleaned[:64]
 
 
@@ -174,45 +198,46 @@ def add_vectors_to_index(
     dimension = int(vectors.shape[1])
     id_array = np.asarray(chunk_ids, dtype=np.int64)
 
-    index_path, meta_path = _index_paths(owner_id)
-    existing_index, existing_meta = load_owner_index(owner_id)
+    with _get_owner_lock(owner_id):
+        index_path, meta_path = _index_paths(owner_id)
+        existing_index, existing_meta = load_owner_index(owner_id)
 
-    if existing_index is None:
-        base_index = faiss.IndexFlatIP(dimension)
-        index = faiss.IndexIDMap2(base_index)
-        metadata = FaissIndexMetadata(
-            owner_id=owner_id,
-            embedding_model=embedding_model,
-            dimension=dimension,
-        )
-    else:
-        assert existing_meta is not None
-        if existing_meta.dimension != dimension:
-            raise AppException(
-                message=(
-                    f"Embedding dimension mismatch for owner '{owner_id}': "
-                    f"index expects {existing_meta.dimension}, got {dimension}."
-                ),
-                status_code=status.HTTP_409_CONFLICT,
-                code="embedding_dimension_mismatch",
+        if existing_index is None:
+            base_index = faiss.IndexFlatIP(dimension)
+            index = faiss.IndexIDMap2(base_index)
+            metadata = FaissIndexMetadata(
+                owner_id=owner_id,
+                embedding_model=embedding_model,
+                dimension=dimension,
             )
-        if existing_meta.embedding_model != embedding_model:
-            raise AppException(
-                message=(
-                    f"Embedding model mismatch: index uses '{existing_meta.embedding_model}', "
-                    f"cannot mix '{embedding_model}' vectors in the same index."
-                ),
-                status_code=status.HTTP_409_CONFLICT,
-                code="embedding_model_mismatch",
-            )
-        index = existing_index
-        metadata = existing_meta
-        # Ensure idempotency if any ID already existed
-        index.remove_ids(id_array)
+        else:
+            assert existing_meta is not None
+            if existing_meta.dimension != dimension:
+                raise AppException(
+                    message=(
+                        f"Embedding dimension mismatch for owner '{owner_id}': "
+                        f"index expects {existing_meta.dimension}, got {dimension}."
+                    ),
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="embedding_dimension_mismatch",
+                )
+            if existing_meta.embedding_model != embedding_model:
+                raise AppException(
+                    message=(
+                        f"Embedding model mismatch: index uses '{existing_meta.embedding_model}', "
+                        f"cannot mix '{embedding_model}' vectors in the same index."
+                    ),
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="embedding_model_mismatch",
+                )
+            index = existing_index
+            metadata = existing_meta
+            # Ensure idempotency if any ID already existed
+            index.remove_ids(id_array)
 
-    index.add_with_ids(vectors, id_array)
-    _write_index_atomically(index_path, meta_path, index, metadata)
-    return int(index.ntotal)
+        index.add_with_ids(vectors, id_array)
+        _write_index_atomically(index_path, meta_path, index, metadata)
+        return int(index.ntotal)
 
 
 def remove_vectors_from_index(
@@ -223,15 +248,16 @@ def remove_vectors_from_index(
     if not chunk_ids:
         return 0
 
-    index_path, meta_path = _index_paths(owner_id)
-    index, metadata = load_owner_index(owner_id)
-    if index is None or metadata is None:
-        return 0
+    with _get_owner_lock(owner_id):
+        index_path, meta_path = _index_paths(owner_id)
+        index, metadata = load_owner_index(owner_id)
+        if index is None or metadata is None:
+            return 0
 
-    id_array = np.asarray(chunk_ids, dtype=np.int64)
-    removed_count = int(index.remove_ids(id_array))
-    _write_index_atomically(index_path, meta_path, index, metadata)
-    return removed_count
+        id_array = np.asarray(chunk_ids, dtype=np.int64)
+        removed_count = int(index.remove_ids(id_array))
+        _write_index_atomically(index_path, meta_path, index, metadata)
+        return removed_count
 
 
 def reconstruct_vectors_by_ids(
@@ -241,18 +267,19 @@ def reconstruct_vectors_by_ids(
     """Reconstruct stored embeddings by chunk ID so identical text avoids re-embedding."""
     if not chunk_ids:
         return {}
-    index, _meta = load_owner_index(owner_id)
-    if index is None or index.ntotal == 0:
-        return {}
+    with _get_owner_lock(owner_id):
+        index, _meta = load_owner_index(owner_id)
+        if index is None or index.ntotal == 0:
+            return {}
 
-    reconstructed: dict[int, list[float]] = {}
-    for cid in chunk_ids:
-        try:
-            vec = index.reconstruct(int(cid))
-            reconstructed[int(cid)] = vec.tolist()
-        except RuntimeError:
-            continue
-    return reconstructed
+        reconstructed: dict[int, list[float]] = {}
+        for cid in chunk_ids:
+            try:
+                vec = index.reconstruct(int(cid))
+                reconstructed[int(cid)] = vec.tolist()
+            except RuntimeError:
+                continue
+        return reconstructed
 
 
 def search_owner_index(
@@ -263,50 +290,51 @@ def search_owner_index(
     expected_embedding_model: str | None = None,
 ) -> list[VectorSearchHit]:
     """Query an owner's FAISS index and return top-k matching chunk IDs and cosine scores."""
-    index, metadata = load_owner_index(owner_id)
-    if index is None or metadata is None or index.ntotal == 0:
-        return []
+    with _get_owner_lock(owner_id):
+        index, metadata = load_owner_index(owner_id)
+        if index is None or metadata is None or index.ntotal == 0:
+            return []
 
-    if expected_embedding_model and metadata.embedding_model != expected_embedding_model:
-        raise AppException(
-            message=(
-                f"Index uses '{metadata.embedding_model}', which does not match "
-                f"configured query model '{expected_embedding_model}'."
-            ),
-            status_code=status.HTTP_409_CONFLICT,
-            code="embedding_model_mismatch",
+        if expected_embedding_model and metadata.embedding_model != expected_embedding_model:
+            raise AppException(
+                message=(
+                    f"Index uses '{metadata.embedding_model}', which does not match "
+                    f"configured query model '{expected_embedding_model}'."
+                ),
+                status_code=status.HTTP_409_CONFLICT,
+                code="embedding_model_mismatch",
+            )
+
+        query_arr = _normalize_vectors([query_embedding])
+        if int(query_arr.shape[1]) != metadata.dimension:
+            raise AppException(
+                message=(
+                    f"Query embedding dimension {query_arr.shape[1]} does not match "
+                    f"index dimension {metadata.dimension}."
+                ),
+                status_code=status.HTTP_409_CONFLICT,
+                code="embedding_dimension_mismatch",
+            )
+
+        if allowed_chunk_ids is not None and len(allowed_chunk_ids) == 0:
+            return []
+
+        fetch_k = (
+            min(int(index.ntotal), max(top_k * 5, 50))
+            if allowed_chunk_ids is not None
+            else min(int(index.ntotal), top_k)
         )
+        scores, ids = index.search(query_arr, fetch_k)
 
-    query_arr = _normalize_vectors([query_embedding])
-    if int(query_arr.shape[1]) != metadata.dimension:
-        raise AppException(
-            message=(
-                f"Query embedding dimension {query_arr.shape[1]} does not match "
-                f"index dimension {metadata.dimension}."
-            ),
-            status_code=status.HTTP_409_CONFLICT,
-            code="embedding_dimension_mismatch",
-        )
+        hits: list[VectorSearchHit] = []
+        for raw_score, raw_id in zip(scores[0], ids[0]):
+            chunk_id = int(raw_id)
+            if chunk_id < 0:
+                continue
+            if allowed_chunk_ids is not None and chunk_id not in allowed_chunk_ids:
+                continue
+            hits.append(VectorSearchHit(chunk_id=chunk_id, score=float(raw_score)))
+            if len(hits) >= top_k:
+                break
 
-    if allowed_chunk_ids is not None and len(allowed_chunk_ids) == 0:
-        return []
-
-    fetch_k = (
-        min(int(index.ntotal), max(top_k * 5, 50))
-        if allowed_chunk_ids is not None
-        else min(int(index.ntotal), top_k)
-    )
-    scores, ids = index.search(query_arr, fetch_k)
-
-    hits: list[VectorSearchHit] = []
-    for raw_score, raw_id in zip(scores[0], ids[0]):
-        chunk_id = int(raw_id)
-        if chunk_id < 0:
-            continue
-        if allowed_chunk_ids is not None and chunk_id not in allowed_chunk_ids:
-            continue
-        hits.append(VectorSearchHit(chunk_id=chunk_id, score=float(raw_score)))
-        if len(hits) >= top_k:
-            break
-
-    return hits
+        return hits

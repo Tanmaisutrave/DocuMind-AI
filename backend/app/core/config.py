@@ -5,7 +5,7 @@ from pathlib import Path
 import secrets
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.1.0"
     ENVIRONMENT: Literal["development", "staging", "production"] = "development"
     DEBUG: bool = True
+    SQL_ECHO: bool = False
     API_V1_PREFIX: str = "/api/v1"
 
     # Google Gemini configuration (verified supported model identifiers)
@@ -98,6 +99,26 @@ class Settings(BaseSettings):
     def normalize_frontend_url(cls, value: str) -> str:
         """Strip trailing slashes from configured frontend origin."""
         return value.strip().rstrip("/")
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> "Settings":
+        """Enforce strict security and MySQL requirements in production."""
+        if self.ENVIRONMENT == "production":
+            if self.DEBUG:
+                raise ValueError("DEBUG must be false when ENVIRONMENT is 'production'.")
+            if (
+                "SECRET_KEY" not in self.model_fields_set
+                or len(self.SECRET_KEY.strip()) < 32
+                or "replace_with" in self.SECRET_KEY.lower()
+            ):
+                raise ValueError(
+                    "An explicit SECRET_KEY (>= 32 chars) must be set in production."
+                )
+            if not self.DATABASE_URL.strip() or self.DATABASE_URL.strip().lower().startswith("sqlite"):
+                raise ValueError(
+                    "A valid MySQL DATABASE_URL must be configured in production (SQLite is disallowed)."
+                )
+        return self
 
     @property
     def cors_origins(self) -> list[str]:

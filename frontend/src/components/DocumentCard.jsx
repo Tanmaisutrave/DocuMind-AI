@@ -15,8 +15,8 @@ export function PdfThumbnail({ document }) {
         <span className="rounded-md bg-[#164E3D] px-2 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
           PDF
         </span>
-        <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-          {document.pages}p
+        <span className="rounded-full bg-[var(--bg-sage)] px-2 py-0.5 text-[10px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
+          {document.isIndexed ? "Indexed" : document.embeddingStatus || "Extracted"}
         </span>
       </div>
 

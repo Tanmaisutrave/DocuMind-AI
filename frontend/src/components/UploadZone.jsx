@@ -224,7 +224,8 @@ export default function UploadZone({
                       {doc.title}
                     </p>
                     <p className="text-[11px] text-[var(--text-secondary)]">
-                      {doc.size} · {doc.pages} pages · {doc.status}
+                      {doc.size} · {doc.pages} pages · {doc.status} ·{" "}
+                      {doc.isIndexed ? "Indexed for AI" : `Index: ${doc.embeddingStatus}`}
                     </p>
                   </div>
                 </div>

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import json
 
 from fastapi import status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -132,16 +132,25 @@ def create_chat_session(
 def list_chat_sessions(
     db: Session,
     owner_id: str,
-) -> list[ChatSessionSummary]:
-    """List all chat sessions owned by owner_id, ordered by updated_at descending."""
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[ChatSessionSummary], int]:
+    """List paginated chat sessions owned by owner_id, ordered by updated_at descending."""
+    total = int(
+        db.execute(
+            select(func.count(ChatSession.id)).where(ChatSession.owner_id == owner_id)
+        ).scalar_one()
+    )
     stmt = (
         select(ChatSession)
         .options(selectinload(ChatSession.messages))
         .where(ChatSession.owner_id == owner_id)
         .order_by(ChatSession.updated_at.desc(), ChatSession.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     )
     sessions = list(db.execute(stmt).scalars().all())
-    return [_to_session_summary(s) for s in sessions]
+    return [_to_session_summary(s) for s in sessions], total
 
 
 def get_chat_session_detail(

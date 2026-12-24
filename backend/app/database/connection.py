@@ -24,13 +24,20 @@ def get_engine() -> Engine:
             "DATABASE_URL is not configured. Set it in backend/.env before accessing the database."
         )
 
+    connect_args = (
+        {"connect_timeout": 5}
+        if settings.DATABASE_URL.lower().startswith("mysql")
+        else {}
+    )
+
     _engine = create_engine(
         settings.DATABASE_URL,
         pool_pre_ping=True,
         pool_recycle=3600,
         pool_size=5,
         max_overflow=10,
-        echo=settings.DEBUG,
+        connect_args=connect_args,
+        echo=settings.SQL_ECHO,
     )
     return _engine
 
