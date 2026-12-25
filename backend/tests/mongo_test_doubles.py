@@ -17,9 +17,12 @@ from app.database.indexes import (
     CHAT_SESSIONS_COLLECTION,
     COUNTERS_COLLECTION,
     DOCUMENT_CHUNKS_COLLECTION,
+    DOCUMENT_INSIGHTS_COLLECTION,
     DOCUMENT_PAGES_COLLECTION,
+    DOCUMENT_SUMMARIES_COLLECTION,
     DOCUMENTS_COLLECTION,
     REVOKED_TOKENS_COLLECTION,
+    SUGGESTED_QUESTIONS_COLLECTION,
     USERS_COLLECTION,
 )
 
@@ -221,6 +224,7 @@ class InMemoryAsyncCollection:
     ) -> dict[str, Any] | None:
         self._maybe_fail()
         set_fields = update.get("$set", {})
+        set_on_insert_fields = update.get("$setOnInsert", {})
         inc_fields = update.get("$inc", {})
         for idx, doc in enumerate(self.docs):
             if _matches_filter(doc, flt):
@@ -234,6 +238,7 @@ class InMemoryAsyncCollection:
                 return deepcopy(candidate) if return_document == ReturnDocument.AFTER else before
         if upsert:
             candidate = deepcopy(flt)
+            candidate.update(deepcopy(set_on_insert_fields))
             candidate.update(deepcopy(set_fields))
             for k, delta in inc_fields.items():
                 candidate[k] = int(candidate.get(k, 0)) + int(delta)
@@ -308,6 +313,18 @@ class InMemoryAsyncMongoDatabase:
             DOCUMENT_CHUNKS_COLLECTION: InMemoryAsyncCollection(
                 DOCUMENT_CHUNKS_COLLECTION,
                 unique_fields=("faiss_id", ("document_id", "chunk_index")),
+            ),
+            DOCUMENT_SUMMARIES_COLLECTION: InMemoryAsyncCollection(
+                DOCUMENT_SUMMARIES_COLLECTION,
+                unique_fields=(("document_id", "summary_type"),),
+            ),
+            DOCUMENT_INSIGHTS_COLLECTION: InMemoryAsyncCollection(
+                DOCUMENT_INSIGHTS_COLLECTION,
+                unique_fields=("document_id",),
+            ),
+            SUGGESTED_QUESTIONS_COLLECTION: InMemoryAsyncCollection(
+                SUGGESTED_QUESTIONS_COLLECTION,
+                unique_fields=(("document_id", "question_hash"),),
             ),
             CHAT_SESSIONS_COLLECTION: InMemoryAsyncCollection(CHAT_SESSIONS_COLLECTION),
             CHAT_MESSAGES_COLLECTION: InMemoryAsyncCollection(CHAT_MESSAGES_COLLECTION),

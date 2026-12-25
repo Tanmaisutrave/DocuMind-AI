@@ -15,7 +15,13 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.exceptions import AppException
-from app.database.indexes import DOCUMENT_PAGES_COLLECTION, DOCUMENTS_COLLECTION
+from app.database.indexes import (
+    DOCUMENT_INSIGHTS_COLLECTION,
+    DOCUMENT_PAGES_COLLECTION,
+    DOCUMENT_SUMMARIES_COLLECTION,
+    DOCUMENTS_COLLECTION,
+    SUGGESTED_QUESTIONS_COLLECTION,
+)
 from app.schemas.document import DocumentPageRecord, DocumentRecord
 from app.services.chunk_service import delete_chunks_by_document, list_raw_chunks_by_document
 from app.services.embedding_service import EmbeddingService
@@ -363,9 +369,18 @@ async def delete_document_by_id(
     raw_chunks = await list_raw_chunks_by_document(mongo_db, document_id, owner_id)
     mongo_faiss_ids = [int(c["faiss_id"]) for c in raw_chunks if "faiss_id" in c]
 
-    # Delete MongoDB chunks, pages, and document metadata
+    # Delete MongoDB chunks, intelligence artifacts, pages, and document metadata
     try:
         await delete_chunks_by_document(mongo_db, document_id, owner_id)
+        await mongo_db[DOCUMENT_SUMMARIES_COLLECTION].delete_many(
+            {"document_id": document_id, "owner_id": owner_id}
+        )
+        await mongo_db[DOCUMENT_INSIGHTS_COLLECTION].delete_many(
+            {"document_id": document_id, "owner_id": owner_id}
+        )
+        await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].delete_many(
+            {"document_id": document_id, "owner_id": owner_id}
+        )
         await mongo_db[DOCUMENT_PAGES_COLLECTION].delete_many(
             {"document_id": document_id, "owner_id": owner_id}
         )

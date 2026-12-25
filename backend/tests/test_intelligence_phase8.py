@@ -1,35 +1,40 @@
-"""Automated tests for Phase 8: Summaries, Insights, Suggested Questions, and Comparison."""
+"""Automated tests for Phase 8 AI intelligence features on MongoDB."""
 
+import asyncio
 from collections.abc import Generator
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 import pytest
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.endpoints.documents import get_intelligence_chat_client
 from app.core.config import settings
 from app.core.dependencies import get_current_owner_id
-from app.database.base import Base
-from app.database.connection import get_db
-from app.main import create_application
-from app.models.document import Document, DocumentPage
-from app.models.intelligence import DocumentInsight, DocumentSummary, SuggestedQuestion
-from app.services.embedding_service import EmbeddingService
-from app.services.mysql_document_compat import (
-    delete_mysql_document_by_id,
-    index_document_mysql as index_document,
+from app.database.indexes import (
+    DOCUMENT_CHUNKS_COLLECTION,
+    DOCUMENT_INSIGHTS_COLLECTION,
+    DOCUMENT_PAGES_COLLECTION,
+    DOCUMENT_SUMMARIES_COLLECTION,
+    DOCUMENTS_COLLECTION,
+    SUGGESTED_QUESTIONS_COLLECTION,
 )
+from app.database.mongo import get_mongo_database
+from app.main import create_application
+from app.services.document_service import delete_document_by_id
+from app.services.embedding_service import EmbeddingService
+from app.services.indexing_service import index_document
 from app.services.summary_service import summarize_document
+from tests.mongo_test_doubles import InMemoryAsyncMongoDatabase
 
 
 class DeterministicIntelEmbedder:
     """Deterministic keyword-projection embedder for comparison tests."""
 
-    KEYWORDS = ("neural", "accuracy", "faiss", "mysql", "latency", "security", "cost")
+    KEYWORDS = ("neural", "accuracy", "faiss", "mongodb", "latency", "security", "cost")
 
     def _vec(self, text: str) -> list[float]:
         lowered = text.lower()
@@ -65,9 +70,8 @@ class MockIntelChatClient:
 def intel_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> Generator[tuple[Session, Path, Path], None, None]:
-    """Isolated SQLite DB (with FK cascades enabled) + upload & FAISS directories."""
-    db_file = tmp_path / "test_intel.db"
+) -> Generator[tuple[InMemoryAsyncMongoDatabase, Path, Path], None, None]:
+    """Isolated MongoDB test double + upload & FAISS directories."""
     upload_dir = tmp_path / "uploads"
     faiss_dir = tmp_path / "faiss"
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -77,31 +81,13 @@ def intel_env(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
 
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
-
-    @event.listens_for(engine, "connect")
-    def _enable_sqlite_fks(dbapi_conn, _conn_record):
-        cursor = dbapi_conn.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
-
-    db = SessionLocal()
-    try:
-        yield db, upload_dir, faiss_dir
-    finally:
-        db.close()
-        engine.dispose()
+    yield InMemoryAsyncMongoDatabase(), upload_dir, faiss_dir
 
 
 def _seed_doc(
-    db: Session,
+    mongo_db: InMemoryAsyncMongoDatabase,
     upload_dir: Path,
     doc_id: str,
     filename: str,
@@ -110,30 +96,49 @@ def _seed_doc(
     processing_status: str = "processed",
     index_it: bool = False,
     embed_service: EmbeddingService | None = None,
-) -> Document:
+) -> str:
     stored = f"{doc_id}.pdf"
     (upload_dir / stored).write_bytes(b"%PDF-1.4\n%test")
+    now = datetime.now(timezone.utc)
 
-    doc = Document(
-        id=doc_id,
-        owner_id=owner_id,
-        original_filename=filename,
-        stored_filename=stored,
-        file_path=stored,
-        mime_type="application/pdf",
-        file_size=256,
-        page_count=len(pages),
-        extracted_char_count=sum(len(t) for _, t in pages),
-        processing_status=processing_status,
-        embedding_status="pending",
-        pages=[
-            DocumentPage(page_number=pnum, content=text, char_count=len(text))
-            for pnum, text in pages
-        ],
+    asyncio.run(
+        mongo_db[DOCUMENTS_COLLECTION].insert_one(
+            {
+                "_id": doc_id,
+                "owner_id": owner_id,
+                "original_filename": filename,
+                "stored_filename": stored,
+                "file_path": stored,
+                "mime_type": "application/pdf",
+                "file_size": 256,
+                "page_count": len(pages),
+                "extracted_char_count": sum(len(t) for _, t in pages),
+                "processing_status": processing_status,
+                "embedding_status": "pending",
+                "embedding_model": None,
+                "chunk_count": 0,
+                "error_message": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
     )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
+    asyncio.run(
+        mongo_db[DOCUMENT_PAGES_COLLECTION].insert_many(
+            [
+                {
+                    "_id": str(uuid4()),
+                    "document_id": doc_id,
+                    "owner_id": owner_id,
+                    "page_number": pnum,
+                    "content": text,
+                    "char_count": len(text),
+                    "created_at": now,
+                }
+                for pnum, text in pages
+            ]
+        )
+    )
 
     if index_it:
         svc = embed_service or EmbeddingService(
@@ -141,36 +146,35 @@ def _seed_doc(
             document_client=DeterministicIntelEmbedder(),
             query_client=DeterministicIntelEmbedder(),
         )
-        index_document(db, doc.id, owner_id=owner_id, embedding_service=svc)
-        db.refresh(doc)
-    return doc
+        asyncio.run(index_document(mongo_db, doc_id, owner_id=owner_id, embedding_service=svc))
+    return doc_id
 
 
 def _build_client(
-    db: Session,
+    mongo_db: InMemoryAsyncMongoDatabase,
     chat_client: MockIntelChatClient,
     owner_id: str = "default",
 ) -> TestClient:
     app = create_application()
-    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_mongo_database] = lambda: mongo_db
     app.dependency_overrides[get_current_owner_id] = lambda: owner_id
     app.dependency_overrides[get_intelligence_chat_client] = lambda: chat_client
     return TestClient(app)
 
 
 def test_all_three_summary_types_caching_and_regeneration(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
-    """Brief, detailed, and executive summaries generate, cache in DB, and regenerate cleanly."""
-    db, upload_dir, _ = intel_env
-    doc = _seed_doc(
-        db,
+    """Brief, detailed, and executive summaries generate, cache in MongoDB, and regenerate."""
+    mongo_db, upload_dir, _ = intel_env
+    doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="10000000-0000-0000-0000-000000000001",
         filename="ml_paper.pdf",
         pages=[
             (1, "Introduction to neural feature extraction and accuracy gains."),
-            (2, ""),  # empty page should trigger extraction limitation note
+            (2, ""),
             (3, "Conclusions demonstrate 15% improvement on benchmark datasets."),
         ],
     )
@@ -181,10 +185,10 @@ def test_all_three_summary_types_caching_and_regeneration(
         }
     )
 
-    with _build_client(db, mock_chat) as client:
+    with _build_client(mongo_db, mock_chat) as client:
         for stype in ("brief", "detailed", "executive"):
             r1 = client.post(
-                f"/api/v1/documents/{doc.id}/summary",
+                f"/api/v1/documents/{doc_id}/summary",
                 json={"summary_type": stype, "regenerate": False},
             )
             assert r1.status_code == 200
@@ -197,35 +201,35 @@ def test_all_three_summary_types_caching_and_regeneration(
         calls_after_first = len(mock_chat.calls)
         assert calls_after_first == 3
 
-        # Cached hit does not invoke Gemini again
         r_cached = client.post(
-            f"/api/v1/documents/{doc.id}/summary",
+            f"/api/v1/documents/{doc_id}/summary",
             json={"summary_type": "brief", "regenerate": False},
         )
         assert r_cached.status_code == 200
         assert r_cached.json()["cached"] is True
         assert len(mock_chat.calls) == calls_after_first
 
-        # Regenerate invokes Gemini and updates row without creating duplicates
         r_regen = client.post(
-            f"/api/v1/documents/{doc.id}/summary",
+            f"/api/v1/documents/{doc_id}/summary",
             json={"summary_type": "brief", "regenerate": True},
         )
         assert r_regen.status_code == 200
         assert r_regen.json()["cached"] is False
         assert len(mock_chat.calls) == calls_after_first + 1
 
-    rows = db.execute(select(DocumentSummary).where(DocumentSummary.document_id == doc.id)).scalars().all()
-    assert len(rows) == 3  # 1 per summary_type, no duplicates
+    rows = asyncio.run(
+        mongo_db[DOCUMENT_SUMMARIES_COLLECTION].find({"document_id": doc_id}).to_list(length=10)
+    )
+    assert len(rows) == 3
 
 
 def test_long_document_map_reduce_summarization(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Long documents exceeding one batch trigger hierarchical map-reduce summarization."""
-    db, upload_dir, _ = intel_env
-    doc = _seed_doc(
-        db,
+    mongo_db, upload_dir, _ = intel_env
+    doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="10000000-0000-0000-0000-000000000002",
         filename="long_report.pdf",
@@ -244,25 +248,27 @@ def test_long_document_map_reduce_summarization(
         )
     )
 
-    result = summarize_document(
-        db=db,
-        document_id=doc.id,
-        summary_type="executive",
-        batch_char_limit=1100,
-        chat_client=mock_chat,
+    result = asyncio.run(
+        summarize_document(
+            mongo_db=mongo_db,
+            document_id=doc_id,
+            summary_type="executive",
+            owner_id="default",
+            batch_char_limit=1100,
+            chat_client=mock_chat,
+        )
     )
-    # 3 map calls + 1 reduce call = 4 calls
     assert len(mock_chat.calls) >= 3
     assert "Cohesive reduced executive summary" in result.summary
 
 
 def test_gemini_failure_handling_on_intelligence_endpoints(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Exhausted Gemini rate limits return clean 429 error payloads without crashing."""
-    db, upload_dir, _ = intel_env
-    doc = _seed_doc(
-        db,
+    mongo_db, upload_dir, _ = intel_env
+    doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="10000000-0000-0000-0000-000000000003",
         filename="rate_limit_doc.pdf",
@@ -273,16 +279,16 @@ def test_gemini_failure_handling_on_intelligence_endpoints(
         permanent_error=RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
     )
 
-    with _build_client(db, failing_chat) as client:
+    with _build_client(mongo_db, failing_chat) as client:
         r_sum = client.post(
-            f"/api/v1/documents/{doc.id}/summary",
+            f"/api/v1/documents/{doc_id}/summary",
             json={"summary_type": "brief"},
         )
         assert r_sum.status_code == 429
         assert r_sum.json()["error"]["code"] == "chat_rate_limited"
 
         r_ins = client.post(
-            f"/api/v1/documents/{doc.id}/insights",
+            f"/api/v1/documents/{doc_id}/insights",
             json={"regenerate": False},
         )
         assert r_ins.status_code == 429
@@ -290,18 +296,18 @@ def test_gemini_failure_handling_on_intelligence_endpoints(
 
 
 def test_structured_insights_and_valid_page_citations(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Insights return structured JSON and strip fabricated/empty page references."""
-    db, upload_dir, _ = intel_env
-    doc = _seed_doc(
-        db,
+    mongo_db, upload_dir, _ = intel_env
+    doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="10000000-0000-0000-0000-000000000004",
         filename="insights_doc.pdf",
         pages=[
-            (1, "DocuMind uses FastAPI and MySQL in 2026."),
-            (2, ""),  # empty page - must not be cited
+            (1, "DocuMind uses FastAPI and MongoDB in 2026."),
+            (2, ""),
             (3, "Accuracy increased by 15% with FAISS indexing."),
         ],
     )
@@ -309,39 +315,37 @@ def test_structured_insights_and_valid_page_citations(
     mock_chat = MockIntelChatClient(
         handler=lambda _m, _i: {
             "main_topics": ["Document Intelligence", "Vector Search"],
-            "keywords": ["FastAPI", "MySQL", "FAISS"],
+            "keywords": ["FastAPI", "MongoDB", "FAISS"],
             "findings": [
                 {
                     "title": "Accuracy Improvement",
                     "description": "FAISS indexing improved accuracy by 15%.",
                     "category": "Results",
-                    # Page 2 (empty) and Page 99 (non-existent) must be filtered out!
                     "page_numbers": [3, 2, 99, "1"],
                 }
             ],
-            "key_facts": ["Built on FastAPI and MySQL."],
+            "key_facts": ["Built on FastAPI and MongoDB."],
             "conclusions": ["FAISS accelerates semantic retrieval."],
-            "named_entities": ["DocuMind", "FastAPI", "MySQL"],
+            "named_entities": ["DocuMind", "FastAPI", "MongoDB"],
             "dates_and_numbers": ["2026", "15%"],
         }
     )
 
-    with _build_client(db, mock_chat) as client:
+    with _build_client(mongo_db, mock_chat) as client:
         resp = client.post(
-            f"/api/v1/documents/{doc.id}/insights",
+            f"/api/v1/documents/{doc_id}/insights",
             json={"regenerate": False},
         )
         assert resp.status_code == 200
         data = resp.json()
         assert data["main_topics"] == ["Document Intelligence", "Vector Search"]
-        assert data["keywords"] == ["FastAPI", "MySQL", "FAISS"]
+        assert data["keywords"] == ["FastAPI", "MongoDB", "FAISS"]
         assert data["findings"][0]["page_numbers"] == [1, 3]
         assert data["dates_and_numbers"] == ["2026", "15%"]
         assert data["cached"] is False
 
-        # Second call returns cached DB row
         resp_cached = client.post(
-            f"/api/v1/documents/{doc.id}/insights",
+            f"/api/v1/documents/{doc_id}/insights",
             json={"regenerate": False},
         )
         assert resp_cached.status_code == 200
@@ -350,12 +354,12 @@ def test_structured_insights_and_valid_page_citations(
 
 
 def test_suggested_questions_generation_and_duplicate_prevention(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Suggested questions deduplicate near-identical questions and persist cleanly."""
-    db, upload_dir, _ = intel_env
-    doc = _seed_doc(
-        db,
+    mongo_db, upload_dir, _ = intel_env
+    doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="10000000-0000-0000-0000-000000000005",
         filename="questions_doc.pdf",
@@ -375,19 +379,18 @@ def test_suggested_questions_generation_and_duplicate_prevention(
         }
     )
 
-    with _build_client(db, mock_chat) as client:
+    with _build_client(mongo_db, mock_chat) as client:
         resp = client.post(
-            f"/api/v1/documents/{doc.id}/suggested-questions",
+            f"/api/v1/documents/{doc_id}/suggested-questions",
             json={"regenerate": False},
         )
         assert resp.status_code == 200
         data = resp.json()
-        # 6 returned with 1 duplicate -> exactly 5 unique questions persisted
         assert len(data["questions"]) == 5
         assert data["cached"] is False
 
         resp_cached = client.post(
-            f"/api/v1/documents/{doc.id}/suggested-questions",
+            f"/api/v1/documents/{doc_id}/suggested-questions",
             json={"regenerate": False},
         )
         assert resp_cached.status_code == 200
@@ -396,27 +399,31 @@ def test_suggested_questions_generation_and_duplicate_prevention(
 
 
 def test_multi_document_comparison_and_citations(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Comparison retrieves balanced FAISS passages and maps document/page citations."""
-    db, upload_dir, _ = intel_env
+    """Comparison retrieves balanced FAISS passages via M4 and maps document/page citations."""
+    mongo_db, upload_dir, _ = intel_env
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicIntelEmbedder(),
         query_client=DeterministicIntelEmbedder(),
     )
+
+    import app.services.indexing_service as _idx_svc
+
+    orig_search = _idx_svc.semantic_search_documents
+
+    async def _search_with_embedder(**kwargs):
+        return await orig_search(**{**kwargs, "embedding_service": embedder})
+
     monkeypatch.setattr(
         "app.services.comparison_service.semantic_search_documents",
-        lambda **kwargs: __import__(
-            "app.services.mysql_document_compat", fromlist=["semantic_search_documents_mysql"]
-        ).semantic_search_documents_mysql(
-            **{**kwargs, "embedding_service": embedder}
-        ),
+        _search_with_embedder,
     )
 
-    doc1 = _seed_doc(
-        db,
+    doc1_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="20000000-0000-0000-0000-000000000001",
         filename="doc_one.pdf",
@@ -424,45 +431,50 @@ def test_multi_document_comparison_and_citations(
         index_it=True,
         embed_service=embedder,
     )
-    doc2 = _seed_doc(
-        db,
+    doc2_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="20000000-0000-0000-0000-000000000002",
         filename="doc_two.pdf",
-        pages=[(5, "FAISS and MySQL lower cost while neural accuracy reaches 88%.")],
+        pages=[(5, "FAISS and MongoDB lower cost while neural accuracy reaches 88%.")],
         index_it=True,
         embed_service=embedder,
     )
 
-    from app.models.document import DocumentChunk
-
-    c1 = db.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc1.id)).scalar_one()
-    c2 = db.execute(select(DocumentChunk).where(DocumentChunk.document_id == doc2.id)).scalar_one()
+    c1 = asyncio.run(
+        mongo_db[DOCUMENT_CHUNKS_COLLECTION].find_one({"document_id": doc1_id})
+    )
+    c2 = asyncio.run(
+        mongo_db[DOCUMENT_CHUNKS_COLLECTION].find_one({"document_id": doc2_id})
+    )
+    assert c1 is not None and c2 is not None
+    c1_fid = int(c1["faiss_id"])
+    c2_fid = int(c2["faiss_id"])
 
     mock_chat = MockIntelChatClient(
         handler=lambda _m, _i: {
-            "overview": "Both documents evaluate neural accuracy, with doc_two adding FAISS/MySQL cost notes.",
+            "overview": "Both documents evaluate neural accuracy, with doc_two adding FAISS/MongoDB cost notes.",
             "main_topics": ["Neural Accuracy", "System Latency & Cost"],
             "similarities": [
                 {
                     "point": "Both report high neural accuracy.",
                     "supporting_documents": ["doc_one.pdf", "doc_two.pdf"],
-                    "cited_chunk_ids": [c1.id, c2.id, 999999],
+                    "cited_chunk_ids": [c1_fid, c2_fid, 999999],
                 }
             ],
             "differences": [
                 {
                     "point": "Infrastructure focus",
-                    "details": "doc_one focuses on latency whereas doc_two covers FAISS and MySQL cost.",
-                    "cited_chunk_ids": [c1.id, c2.id],
+                    "details": "doc_one focuses on latency whereas doc_two covers FAISS and MongoDB cost.",
+                    "cited_chunk_ids": [c1_fid, c2_fid],
                 }
             ],
             "important_findings": [
                 {
                     "title": "90% Accuracy",
                     "description": "doc_one reports 90% accuracy with low latency.",
-                    "document_id": doc1.id,
-                    "cited_chunk_ids": [c1.id],
+                    "document_id": doc1_id,
+                    "cited_chunk_ids": [c1_fid],
                 }
             ],
             "contradictions": [],
@@ -471,11 +483,11 @@ def test_multi_document_comparison_and_citations(
         }
     )
 
-    with _build_client(db, mock_chat) as client:
+    with _build_client(mongo_db, mock_chat) as client:
         resp = client.post(
             "/api/v1/documents/compare",
             json={
-                "document_ids": [doc1.id, doc2.id],
+                "document_ids": [doc1_id, doc2_id],
                 "comparison_question": "Compare accuracy, latency, and cost findings.",
             },
         )
@@ -483,35 +495,35 @@ def test_multi_document_comparison_and_citations(
         data = resp.json()
         assert data["insufficient_context"] is False
         assert len(data["similarities"]) == 1
-        assert len(data["similarities"][0]["citations"]) == 2  # 999999 filtered out
+        assert len(data["similarities"][0]["citations"]) == 2
         assert data["important_findings"][0]["page_numbers"] == [2]
-        assert {c["document_id"] for c in data["citations"]} == {doc1.id, doc2.id}
+        assert {c["document_id"] for c in data["citations"]} == {doc1_id, doc2_id}
 
 
 def test_cross_owner_missing_unreadable_validation_and_cascade_delete(
-    intel_env: tuple[Session, Path, Path],
+    intel_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
-    """Enforces owner isolation, missing/unreadable/validation errors, and cascade delete."""
-    db, upload_dir, _ = intel_env
+    """Enforces owner isolation, missing/unreadable/validation errors, and MongoDB cascade delete."""
+    mongo_db, upload_dir, _ = intel_env
 
-    alpha_doc = _seed_doc(
-        db,
+    alpha_doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="30000000-0000-0000-0000-000000000001",
         filename="alpha.pdf",
         pages=[(1, "Alpha content for cascade delete and summary test.")],
         owner_id="user_alpha",
     )
-    unreadable_doc = _seed_doc(
-        db,
+    unreadable_doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="30000000-0000-0000-0000-000000000002",
         filename="unreadable.pdf",
         pages=[(1, "   ")],
         owner_id="user_alpha",
     )
-    beta_doc = _seed_doc(
-        db,
+    beta_doc_id = _seed_doc(
+        mongo_db,
         upload_dir,
         doc_id="30000000-0000-0000-0000-000000000003",
         filename="beta_secret.pdf",
@@ -535,42 +547,36 @@ def test_cross_owner_missing_unreadable_validation_and_cascade_delete(
         }
     )
 
-    # Populate all three intelligence tables for alpha_doc, then test cross-owner & cascade delete
-    with _build_client(db, mock_chat, owner_id="user_alpha") as alpha_client:
-        assert alpha_client.post(f"/api/v1/documents/{alpha_doc.id}/summary", json={"summary_type": "brief"}).status_code == 200
-        assert alpha_client.post(f"/api/v1/documents/{alpha_doc.id}/insights", json={}).status_code == 200
-        assert alpha_client.post(f"/api/v1/documents/{alpha_doc.id}/suggested-questions", json={}).status_code == 200
+    with _build_client(mongo_db, mock_chat, owner_id="user_alpha") as alpha_client:
+        assert alpha_client.post(f"/api/v1/documents/{alpha_doc_id}/summary", json={"summary_type": "brief"}).status_code == 200
+        assert alpha_client.post(f"/api/v1/documents/{alpha_doc_id}/insights", json={}).status_code == 200
+        assert alpha_client.post(f"/api/v1/documents/{alpha_doc_id}/suggested-questions", json={}).status_code == 200
 
-        # Unreadable doc -> 422
-        r_unread = alpha_client.post(f"/api/v1/documents/{unreadable_doc.id}/summary", json={"summary_type": "brief"})
+        r_unread = alpha_client.post(f"/api/v1/documents/{unreadable_doc_id}/summary", json={"summary_type": "brief"})
         assert r_unread.status_code == 422
         assert r_unread.json()["error"]["code"] == "unreadable_document"
 
-        # Missing doc -> 404
         r_missing = alpha_client.post("/api/v1/documents/does-not-exist/insights", json={})
         assert r_missing.status_code == 404
 
-        # Cross-owner access to beta_doc -> 404
-        assert alpha_client.post(f"/api/v1/documents/{beta_doc.id}/summary", json={"summary_type": "brief"}).status_code == 404
-        assert alpha_client.post(f"/api/v1/documents/{beta_doc.id}/insights", json={}).status_code == 404
-        assert alpha_client.post(f"/api/v1/documents/{beta_doc.id}/suggested-questions", json={}).status_code == 404
+        assert alpha_client.post(f"/api/v1/documents/{beta_doc_id}/summary", json={"summary_type": "brief"}).status_code == 404
+        assert alpha_client.post(f"/api/v1/documents/{beta_doc_id}/insights", json={}).status_code == 404
+        assert alpha_client.post(f"/api/v1/documents/{beta_doc_id}/suggested-questions", json={}).status_code == 404
         assert alpha_client.post(
             "/api/v1/documents/compare",
-            json={"document_ids": [alpha_doc.id, beta_doc.id], "comparison_question": "Compare"},
+            json={"document_ids": [alpha_doc_id, beta_doc_id], "comparison_question": "Compare"},
         ).status_code == 404
 
-        # Validation error: invalid summary_type & < 2 docs for compare -> 422
-        assert alpha_client.post(f"/api/v1/documents/{alpha_doc.id}/summary", json={"summary_type": "invalid"}).status_code == 422
-        assert alpha_client.post("/api/v1/documents/compare", json={"document_ids": [alpha_doc.id], "comparison_question": "Compare"}).status_code == 422
+        assert alpha_client.post(f"/api/v1/documents/{alpha_doc_id}/summary", json={"summary_type": "invalid"}).status_code == 422
+        assert alpha_client.post("/api/v1/documents/compare", json={"document_ids": [alpha_doc_id], "comparison_question": "Compare"}).status_code == 422
 
-        # Compare with unindexed doc -> 422 documents_not_indexed
         assert alpha_client.post(
             "/api/v1/documents/compare",
-            json={"document_ids": [alpha_doc.id, unreadable_doc.id], "comparison_question": "Compare them"},
+            json={"document_ids": [alpha_doc_id, unreadable_doc_id], "comparison_question": "Compare them"},
         ).status_code == 422
 
-    # Cascading deletion removes all summaries, insights, and suggested questions for alpha_doc
-    delete_mysql_document_by_id(db, alpha_doc.id, owner_id="user_alpha")
-    assert db.execute(select(DocumentSummary).where(DocumentSummary.document_id == alpha_doc.id)).scalars().all() == []
-    assert db.execute(select(DocumentInsight).where(DocumentInsight.document_id == alpha_doc.id)).scalars().all() == []
-    assert db.execute(select(SuggestedQuestion).where(SuggestedQuestion.document_id == alpha_doc.id)).scalars().all() == []
+    # Cascading MongoDB deletion removes all summaries, insights, and suggested questions for alpha_doc_id
+    asyncio.run(delete_document_by_id(mongo_db, alpha_doc_id, owner_id="user_alpha"))
+    assert asyncio.run(mongo_db[DOCUMENT_SUMMARIES_COLLECTION].count_documents({"document_id": alpha_doc_id})) == 0
+    assert asyncio.run(mongo_db[DOCUMENT_INSIGHTS_COLLECTION].count_documents({"document_id": alpha_doc_id})) == 0
+    assert asyncio.run(mongo_db[SUGGESTED_QUESTIONS_COLLECTION].count_documents({"document_id": alpha_doc_id})) == 0

@@ -1,14 +1,13 @@
 """Document upload, listing, detail, streaming, deletion (MongoDB) & M4-M6 AI/indexing endpoints."""
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pymongo.asynchronous.database import AsyncDatabase
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from app.core.dependencies import get_current_owner_id
-from app.database.connection import get_db, get_optional_mysql_db
-from app.database.mongo import get_mongo_database, resolve_optional_mongo_database
+from app.database.connection import get_optional_mysql_db
+from app.database.mongo import get_mongo_database
 from app.schemas.document import (
     DocumentDeleteResponse,
     DocumentDetailResponse,
@@ -41,7 +40,6 @@ from app.services.document_service import (
 )
 from app.services.indexing_service import index_document, semantic_search_documents
 from app.services.insights_service import extract_document_insights
-from app.services.mysql_document_compat import ensure_mysql_documents_for_legacy_services
 from app.services.rag_service import ChatModelClient
 from app.services.suggested_questions_service import generate_suggested_questions
 from app.services.summary_service import summarize_document
@@ -90,22 +88,13 @@ async def upload_document(
 )
 async def compare_uploaded_documents(
     payload: DocumentCompareRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> DocumentCompareResponse:
-    """Retrieve passages via FAISS across selected documents and synthesize a cited comparison."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    """Retrieve passages via MongoDB+FAISS across selected documents and synthesize comparison."""
+    return await compare_documents(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=payload.document_ids,
-        owner_id=owner_id,
-    )
-    return await run_in_threadpool(
-        compare_documents,
-        db=db,
         document_ids=payload.document_ids,
         comparison_question=payload.comparison_question,
         owner_id=owner_id,
@@ -196,22 +185,13 @@ async def index_uploaded_document(
 async def create_document_summary(
     document_id: str,
     payload: SummaryRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> SummaryResponse:
-    """Generate a brief, detailed, or executive summary from stored document pages."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    """Generate or retrieve a brief, detailed, or executive summary from MongoDB."""
+    return await summarize_document(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=[document_id],
-        owner_id=owner_id,
-    )
-    return await run_in_threadpool(
-        summarize_document,
-        db=db,
         document_id=document_id,
         summary_type=payload.summary_type,
         regenerate=payload.regenerate,
@@ -228,22 +208,13 @@ async def create_document_summary(
 async def create_document_insights(
     document_id: str,
     payload: InsightsRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> InsightsResponse:
     """Extract topics, keywords, findings with page provenance, entities, and conclusions."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    return await extract_document_insights(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=[document_id],
-        owner_id=owner_id,
-    )
-    return await run_in_threadpool(
-        extract_document_insights,
-        db=db,
         document_id=document_id,
         regenerate=payload.regenerate,
         owner_id=owner_id,
@@ -259,22 +230,13 @@ async def create_document_insights(
 async def create_suggested_questions(
     document_id: str,
     payload: SuggestedQuestionsRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     chat_client: ChatModelClient | None = Depends(get_intelligence_chat_client),
 ) -> SuggestedQuestionsResponse:
     """Generate 5-10 categorized, non-duplicate questions answerable from the PDF."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    return await generate_suggested_questions(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=[document_id],
-        owner_id=owner_id,
-    )
-    return await run_in_threadpool(
-        generate_suggested_questions,
-        db=db,
         document_id=document_id,
         regenerate=payload.regenerate,
         owner_id=owner_id,

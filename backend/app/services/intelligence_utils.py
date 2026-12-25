@@ -1,18 +1,23 @@
-"""Shared helpers for document loading, page-tagged batching, and Gemini JSON calls."""
+"""Shared MongoDB helpers for document loading, page-tagged batching, and Gemini JSON calls."""
 
+from datetime import datetime, timezone
 import json
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from fastapi import status
 from langchain_core.messages import HumanMessage, SystemMessage
-from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from pymongo.asynchronous.database import AsyncDatabase
+from starlette.concurrency import run_in_threadpool
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.core.config import settings
 from app.core.exceptions import AppException
-from app.models.document import Document, DocumentPage
+from app.services.document_service import (
+    DocumentPageRecord,
+    DocumentRecord,
+    get_document_with_pages,
+)
 from app.services.embedding_service import _is_transient_api_error
 from app.services.rag_service import (
     ChatModelClient,
@@ -25,26 +30,42 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL
 DEFAULT_BATCH_CHAR_LIMIT = 12000
 
 
-def load_owned_document_with_pages(
-    db: Session,
-    document_id: str,
-    owner_id: str = "default",
-) -> tuple[Document, list[DocumentPage], str | None]:
-    """Validate ownership and return non-empty extracted pages plus any extraction limitation note."""
-    stmt = (
-        select(Document)
-        .options(selectinload(Document.pages))
-        .where(Document.id == document_id, Document.owner_id == owner_id)
-    )
-    document = db.execute(stmt).scalar_one_or_none()
-    if document is None:
-        raise AppException(
-            message=f"Document '{document_id}' was not found.",
-            status_code=status.HTTP_404_NOT_FOUND,
-            code="document_not_found",
-        )
+def _to_utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
-    if document.processing_status == "failed" or not document.pages:
+
+def is_cache_stale_for_document(cached_doc: dict[str, Any], document: DocumentRecord) -> bool:
+    """Detect whether cached AI artifacts predate document reprocessing or text updates."""
+    cached_chars = cached_doc.get("source_char_count")
+    if cached_chars is not None and int(cached_chars) != document.extracted_char_count:
+        return True
+
+    cached_doc_updated = cached_doc.get("document_updated_at")
+    if isinstance(cached_doc_updated, datetime):
+        cached_utc = _to_utc_datetime(cached_doc_updated)
+        doc_utc = _to_utc_datetime(document.updated_at)
+        # Account for MongoDB BSON millisecond timestamp precision truncation
+        if abs((cached_utc - doc_utc).total_seconds()) > 0.002:
+            return True
+
+    return False
+
+
+async def load_owned_document_with_pages(
+    mongo_db: AsyncDatabase,
+    document_id: str,
+    owner_id: str,
+) -> tuple[DocumentRecord, list[DocumentPageRecord], str | None]:
+    """Validate ownership in MongoDB and return non-empty pages plus extraction notes."""
+    document, pages = await get_document_with_pages(
+        mongo_db=mongo_db,
+        document_id=document_id,
+        owner_id=owner_id,
+    )
+
+    if document.processing_status == "failed" or not pages:
         raise AppException(
             message="Document has no extracted text available for AI analysis.",
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -52,7 +73,8 @@ def load_owned_document_with_pages(
         )
 
     non_empty_pages = [
-        page for page in sorted(document.pages, key=lambda p: p.page_number)
+        page
+        for page in sorted(pages, key=lambda p: p.page_number)
         if (page.content or "").strip()
     ]
     if not non_empty_pages:
@@ -62,11 +84,11 @@ def load_owned_document_with_pages(
             code="unreadable_document",
         )
 
-    empty_count = len(document.pages) - len(non_empty_pages)
+    empty_count = len(pages) - len(non_empty_pages)
     limitations_note: str | None = None
     if empty_count > 0:
         limitations_note = (
-            f"Text extraction was incomplete: {empty_count} of {len(document.pages)} "
+            f"Text extraction was incomplete: {empty_count} of {len(pages)} "
             f"pages contained no extractable text (possibly scanned images or blank pages)."
         )
 
@@ -74,7 +96,7 @@ def load_owned_document_with_pages(
 
 
 def build_page_tagged_batches(
-    pages: list[DocumentPage],
+    pages: Sequence[DocumentPageRecord | Any],
     max_chars_per_batch: int = DEFAULT_BATCH_CHAR_LIMIT,
 ) -> list[str]:
     """Group [Page N] text blocks into token-safe batches without dropping pages."""
@@ -83,7 +105,7 @@ def build_page_tagged_batches(
     current_len = 0
 
     for page in pages:
-        safe_content = page.content.replace("</source>", "&lt;/source&gt;").strip()
+        safe_content = str(page.content or "").replace("</source>", "&lt;/source&gt;").strip()
         tagged = f"[Page {page.page_number}]\n{safe_content}"
 
         if len(tagged) > max_chars_per_batch:
@@ -147,7 +169,7 @@ def invoke_gemini_json(
     system_prompt: str,
     human_prompt: str,
 ) -> dict[str, Any]:
-    """Call Gemini with retry handling and parse a JSON object response."""
+    """Call Gemini synchronously with retry handling and parse a JSON object response."""
     try:
         raw_response = _invoke_with_retry(client, system_prompt, human_prompt)
     except AppException:
@@ -175,3 +197,17 @@ def invoke_gemini_json(
             code="invalid_ai_response",
         )
     return parsed
+
+
+async def invoke_gemini_json_async(
+    client: ChatModelClient,
+    system_prompt: str,
+    human_prompt: str,
+) -> dict[str, Any]:
+    """Run Gemini JSON invocation off the FastAPI async event loop."""
+    return await run_in_threadpool(
+        invoke_gemini_json,
+        client,
+        system_prompt,
+        human_prompt,
+    )

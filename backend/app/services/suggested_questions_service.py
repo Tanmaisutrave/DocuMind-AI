@@ -1,24 +1,29 @@
-"""Automatic suggested-question generation service with deduplication and persistence."""
+"""Asynchronous MongoDB suggested-question generation service with deduplication."""
 
+from datetime import datetime, timezone
 import hashlib
+import logging
 from typing import Any
+from uuid import uuid4
 
 from fastapi import status
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.core.exceptions import AppException
-from app.models.intelligence import SuggestedQuestion
+from app.database.indexes import SUGGESTED_QUESTIONS_COLLECTION
 from app.schemas.intelligence import SuggestedQuestionItem, SuggestedQuestionsResponse
 from app.services.intelligence_utils import (
     DEFAULT_BATCH_CHAR_LIMIT,
     build_page_tagged_batches,
     get_or_create_chat_client,
-    invoke_gemini_json,
+    invoke_gemini_json_async,
+    is_cache_stale_for_document,
     load_owned_document_with_pages,
 )
 from app.services.rag_service import ChatModelClient
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_CATEGORIES: tuple[str, ...] = (
     "General Understanding",
@@ -103,45 +108,53 @@ def _deduplicate_questions(raw_items: Any) -> list[tuple[str, str, str]]:
     return unique
 
 
-def generate_suggested_questions(
-    db: Session,
+async def generate_suggested_questions(
+    mongo_db: AsyncDatabase,
     document_id: str,
     regenerate: bool = False,
-    owner_id: str = "default",
+    owner_id: str = "",
     batch_char_limit: int = DEFAULT_BATCH_CHAR_LIMIT,
     model_name: str | None = None,
     chat_client: ChatModelClient | None = None,
 ) -> SuggestedQuestionsResponse:
-    """Return cached or freshly generated, deduplicated suggested questions for a document."""
-    document, non_empty_pages, _limitations = load_owned_document_with_pages(
-        db=db,
+    """Return cached or freshly generated, deduplicated suggested questions from MongoDB."""
+    document, non_empty_pages, _limitations = await load_owned_document_with_pages(
+        mongo_db=mongo_db,
         document_id=document_id,
         owner_id=owner_id,
     )
 
-    existing_rows = list(
-        db.execute(
-            select(SuggestedQuestion)
-            .where(SuggestedQuestion.document_id == document.id)
-            .order_by(SuggestedQuestion.display_order)
+    try:
+        existing_cursor = (
+            mongo_db[SUGGESTED_QUESTIONS_COLLECTION]
+            .find({"document_id": document.id, "owner_id": owner_id})
+            .sort("display_order", 1)
         )
-        .scalars()
-        .all()
-    )
+        existing_docs = await existing_cursor.to_list(length=50)
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
 
-    if existing_rows and not regenerate:
+    if (
+        existing_docs
+        and not regenerate
+        and not is_cache_stale_for_document(existing_docs[0], document)
+    ):
         return SuggestedQuestionsResponse(
             document_id=document.id,
             original_filename=document.original_filename,
             questions=[
                 SuggestedQuestionItem(
-                    id=row.id,
-                    question=row.question,
-                    category=row.category,
+                    id=str(doc["_id"]),
+                    question=str(doc["question"]),
+                    category=str(doc["category"]),
                 )
-                for row in existing_rows
+                for doc in existing_docs
             ],
-            model=existing_rows[0].model_name,
+            model=str(existing_docs[0]["model_name"]),
             cached=True,
         )
 
@@ -166,7 +179,11 @@ def generate_suggested_questions(
         f"<source>\n{context_excerpt}\n</source>"
     )
 
-    payload = invoke_gemini_json(client, _QUESTIONS_SYSTEM_PROMPT, human_prompt)
+    payload = await invoke_gemini_json_async(
+        client,
+        _QUESTIONS_SYSTEM_PROMPT,
+        human_prompt,
+    )
     deduped = _deduplicate_questions(payload.get("questions"))
 
     if not deduped:
@@ -176,34 +193,67 @@ def generate_suggested_questions(
             code="empty_ai_response",
         )
 
-    try:
-        if existing_rows:
-            for row in existing_rows:
-                db.delete(row)
-            db.flush()
+    now = datetime.now(timezone.utc)
+    new_docs: list[dict[str, Any]] = [
+        {
+            "_id": str(uuid4()),
+            "document_id": document.id,
+            "owner_id": owner_id,
+            "question": q_text,
+            "question_hash": q_hash,
+            "category": category,
+            "display_order": idx,
+            "model_name": active_model,
+            "source_char_count": document.extracted_char_count,
+            "document_updated_at": document.updated_at,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for idx, (q_text, q_hash, category) in enumerate(deduped)
+    ]
 
-        new_rows = [
-            SuggestedQuestion(
-                document_id=document.id,
-                owner_id=document.owner_id,
-                question=q_text,
-                question_hash=q_hash,
-                category=category,
-                display_order=idx,
-                model_name=active_model,
+    try:
+        if existing_docs:
+            await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].delete_many(
+                {"document_id": document.id, "owner_id": owner_id}
             )
-            for idx, (q_text, q_hash, category) in enumerate(deduped)
-        ]
-        db.add_all(new_rows)
-        db.commit()
-        for row in new_rows:
-            db.refresh(row)
-    except SQLAlchemyError as exc:
-        db.rollback()
+        try:
+            await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(new_docs)
+        except DuplicateKeyError as exc:
+            if existing_docs:
+                try:
+                    await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(existing_docs)
+                except PyMongoError:
+                    logger.error(
+                        "reconciliation_required operation=restore_suggested_questions document_id=%s",
+                        document.id,
+                    )
+            raise AppException(
+                message="Concurrent update detected for suggested questions. Please retry.",
+                status_code=status.HTTP_409_CONFLICT,
+                code="suggested_questions_conflict",
+            ) from exc
+        except PyMongoError as exc:
+            if existing_docs:
+                try:
+                    await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(existing_docs)
+                except PyMongoError:
+                    logger.error(
+                        "reconciliation_required operation=restore_suggested_questions document_id=%s",
+                        document.id,
+                    )
+            raise AppException(
+                message="Failed to persist suggested questions.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="database_unavailable",
+            ) from exc
+    except AppException:
+        raise
+    except PyMongoError as exc:
         raise AppException(
             message="Failed to persist suggested questions.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_error",
+            code="database_unavailable",
         ) from exc
 
     return SuggestedQuestionsResponse(
@@ -211,11 +261,11 @@ def generate_suggested_questions(
         original_filename=document.original_filename,
         questions=[
             SuggestedQuestionItem(
-                id=row.id,
-                question=row.question,
-                category=row.category,
+                id=str(doc["_id"]),
+                question=str(doc["question"]),
+                category=str(doc["category"]),
             )
-            for row in new_rows
+            for doc in new_docs
         ],
         model=active_model,
         cached=False,

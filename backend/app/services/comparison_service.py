@@ -1,14 +1,14 @@
-"""Multi-document comparison service using FAISS retrieval and Gemini."""
+"""Asynchronous MongoDB multi-document comparison service using FAISS retrieval and Gemini."""
 
 from typing import Any
 
 from fastapi import status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import PyMongoError
 
 from app.core.config import settings
 from app.core.exceptions import AppException
-from app.models.document import Document
+from app.database.indexes import DOCUMENTS_COLLECTION
 from app.schemas.intelligence import (
     ComparisonCitation,
     ComparisonContradiction,
@@ -17,14 +17,12 @@ from app.schemas.intelligence import (
     ComparisonSimilarity,
     DocumentCompareResponse,
 )
+from app.services.document_service import DocumentRecord, to_document_record
 from app.services.embedding_service import EmbeddingService
-from app.services.mysql_document_compat import (
-    SearchResultItem,
-    semantic_search_documents_mysql as semantic_search_documents,
-)
+from app.services.indexing_service import SearchResultItem, semantic_search_documents
 from app.services.intelligence_utils import (
     get_or_create_chat_client,
-    invoke_gemini_json,
+    invoke_gemini_json_async,
 )
 from app.services.rag_service import ChatModelClient, _format_excerpt
 
@@ -76,11 +74,11 @@ Respond strictly with valid JSON matching this schema:
 }"""
 
 
-def _validate_owned_indexed_docs(
-    db: Session,
+async def _validate_owned_indexed_docs(
+    mongo_db: AsyncDatabase,
     owner_id: str,
     document_ids: list[str],
-) -> list[Document]:
+) -> list[DocumentRecord]:
     if len(document_ids) < 2:
         raise AppException(
             message="At least two distinct documents must be selected for comparison.",
@@ -88,17 +86,23 @@ def _validate_owned_indexed_docs(
             code="insufficient_documents_for_comparison",
         )
 
-    rows = list(
-        db.execute(
-            select(Document).where(
-                Document.owner_id == owner_id,
-                Document.id.in_(document_ids),
-            )
+    try:
+        cursor = mongo_db[DOCUMENTS_COLLECTION].find(
+            {
+                "owner_id": owner_id,
+                "_id": {"$in": document_ids},
+            }
         )
-        .scalars()
-        .all()
-    )
-    by_id = {doc.id: doc for doc in rows}
+        raw_docs = await cursor.to_list(length=len(document_ids))
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+
+    records = [to_document_record(doc) for doc in raw_docs]
+    by_id = {doc.id: doc for doc in records}
 
     missing = [doc_id for doc_id in document_ids if doc_id not in by_id]
     if missing:
@@ -110,7 +114,7 @@ def _validate_owned_indexed_docs(
 
     unindexed = [
         doc.original_filename
-        for doc in rows
+        for doc in records
         if doc.embedding_status != "indexed" or doc.chunk_count <= 0
     ]
     if unindexed:
@@ -193,11 +197,11 @@ def _map_chunk_ids_to_citations(
     return citations
 
 
-def compare_documents(
-    db: Session,
+async def compare_documents(
+    mongo_db: AsyncDatabase,
     document_ids: list[str],
     comparison_question: str,
-    owner_id: str = "default",
+    owner_id: str = "",
     top_k_per_doc: int = 4,
     similarity_threshold: float | None = None,
     max_context_chars: int | None = None,
@@ -205,9 +209,9 @@ def compare_documents(
     chat_client: ChatModelClient | None = None,
     model_name: str | None = None,
 ) -> DocumentCompareResponse:
-    """Retrieve passages across >= 2 owned indexed PDFs and synthesize a grounded comparison."""
-    docs = _validate_owned_indexed_docs(
-        db=db,
+    """Retrieve passages across >= 2 owned indexed PDFs in MongoDB+FAISS and synthesize comparison."""
+    docs = await _validate_owned_indexed_docs(
+        mongo_db=mongo_db,
         owner_id=owner_id,
         document_ids=document_ids,
     )
@@ -220,8 +224,8 @@ def compare_documents(
 
     per_doc_hits: dict[str, list[SearchResultItem]] = {}
     for doc in docs:
-        _emb_model, hits = semantic_search_documents(
-            db=db,
+        _emb_model, hits = await semantic_search_documents(
+            mongo_db=mongo_db,
             query=comparison_question,
             owner_id=owner_id,
             document_ids=[doc.id],
@@ -276,7 +280,11 @@ def compare_documents(
         f"Retrieved Excerpts:\n{context_text}"
     )
 
-    payload = invoke_gemini_json(client, _COMPARISON_SYSTEM_PROMPT, human_prompt)
+    payload = await invoke_gemini_json_async(
+        client,
+        _COMPARISON_SYSTEM_PROMPT,
+        human_prompt,
+    )
     insufficient = bool(payload.get("insufficient_context", False))
 
     similarities: list[ComparisonSimilarity] = []
@@ -347,7 +355,6 @@ def compare_documents(
                 )
             )
 
-    # Aggregate unique verified citations referenced across sections (or all supplied chunks)
     all_citations: list[ComparisonCitation] = []
     seen_cids: set[int] = set()
     for section_cits in (

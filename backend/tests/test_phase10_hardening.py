@@ -103,9 +103,17 @@ class DeterministicE2EChatClient:
             )
 
         if "comparison analyst" in sys_text.lower():
-            chunk_ids = [
-                int(r) for r in self.db.execute(select(DocumentChunk.id)).scalars().all()
-            ]
+            chunk_ids: list[int] = []
+            if self.fake_mongo is not None:
+                chunk_ids = [
+                    int(d["faiss_id"])
+                    for d in self.fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
+                    if "faiss_id" in d
+                ]
+            if not chunk_ids:
+                chunk_ids = [
+                    int(r) for r in self.db.execute(select(DocumentChunk.id)).scalars().all()
+                ]
             return AIMessage(
                 content=json.dumps(
                     {

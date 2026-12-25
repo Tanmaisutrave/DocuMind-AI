@@ -71,7 +71,7 @@ class SuggestedQuestionsRequest(BaseModel):
 class SuggestedQuestionItem(BaseModel):
     """Single categorized suggested question answerable from the PDF."""
 
-    id: int
+    id: str | int
     question: str
     category: str
 

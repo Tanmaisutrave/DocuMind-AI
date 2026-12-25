@@ -102,6 +102,14 @@ COLLECTION_INDEXES: Final[dict[str, list[IndexModel]]] = {
             name="uq_document_summaries_doc_type",
         ),
         IndexModel(
+            [("owner_id", ASCENDING), ("document_id", ASCENDING), ("summary_type", ASCENDING)],
+            name="ix_document_summaries_owner_doc_type",
+        ),
+        IndexModel(
+            [("owner_id", ASCENDING), ("updated_at", DESCENDING)],
+            name="ix_document_summaries_owner_updated",
+        ),
+        IndexModel(
             [("owner_id", ASCENDING)],
             name="ix_document_summaries_owner_id",
         ),
@@ -111,6 +119,10 @@ COLLECTION_INDEXES: Final[dict[str, list[IndexModel]]] = {
             [("document_id", ASCENDING)],
             unique=True,
             name="uq_document_insights_doc_id",
+        ),
+        IndexModel(
+            [("owner_id", ASCENDING), ("document_id", ASCENDING)],
+            name="ix_document_insights_owner_doc",
         ),
         IndexModel(
             [("owner_id", ASCENDING)],
@@ -126,6 +138,10 @@ COLLECTION_INDEXES: Final[dict[str, list[IndexModel]]] = {
         IndexModel(
             [("document_id", ASCENDING), ("display_order", ASCENDING)],
             name="ix_suggested_questions_doc_order",
+        ),
+        IndexModel(
+            [("owner_id", ASCENDING), ("document_id", ASCENDING), ("display_order", ASCENDING)],
+            name="ix_suggested_questions_owner_doc_order",
         ),
         IndexModel(
             [("owner_id", ASCENDING)],

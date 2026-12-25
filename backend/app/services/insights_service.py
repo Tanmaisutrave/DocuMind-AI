@@ -1,22 +1,24 @@
-"""Structured key insights and topic extraction service with page provenance."""
+"""Asynchronous MongoDB structured key insights and topic extraction service."""
 
 from datetime import datetime, timezone
 import json
 from typing import Any
+from uuid import uuid4
 
 from fastapi import status
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from pymongo import ReturnDocument
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.core.exceptions import AppException
-from app.models.intelligence import DocumentInsight
+from app.database.indexes import DOCUMENT_INSIGHTS_COLLECTION
 from app.schemas.intelligence import InsightFinding, InsightsResponse
 from app.services.intelligence_utils import (
     DEFAULT_BATCH_CHAR_LIMIT,
     build_page_tagged_batches,
     get_or_create_chat_client,
-    invoke_gemini_json,
+    invoke_gemini_json_async,
+    is_cache_stale_for_document,
     load_owned_document_with_pages,
 )
 from app.services.rag_service import ChatModelClient
@@ -145,29 +147,50 @@ def _merge_insight_payloads(
     }
 
 
-def extract_document_insights(
-    db: Session,
+def _extract_stored_payload(doc: dict[str, Any]) -> dict[str, Any]:
+    raw_insights = doc.get("insights")
+    if isinstance(raw_insights, dict):
+        return raw_insights
+    raw_json = doc.get("insights_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        return json.loads(raw_json)
+    return {}
+
+
+async def extract_document_insights(
+    mongo_db: AsyncDatabase,
     document_id: str,
     regenerate: bool = False,
-    owner_id: str = "default",
+    owner_id: str = "",
     batch_char_limit: int = DEFAULT_BATCH_CHAR_LIMIT,
     model_name: str | None = None,
     chat_client: ChatModelClient | None = None,
 ) -> InsightsResponse:
     """Extract and cache structured topics, findings, entities, and verified page citations."""
-    document, non_empty_pages, limitations_note = load_owned_document_with_pages(
-        db=db,
+    document, non_empty_pages, limitations_note = await load_owned_document_with_pages(
+        mongo_db=mongo_db,
         document_id=document_id,
         owner_id=owner_id,
     )
     valid_pages = {page.page_number for page in non_empty_pages}
 
-    existing = db.execute(
-        select(DocumentInsight).where(DocumentInsight.document_id == document.id)
-    ).scalar_one_or_none()
+    try:
+        existing = await mongo_db[DOCUMENT_INSIGHTS_COLLECTION].find_one(
+            {"document_id": document.id, "owner_id": owner_id}
+        )
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
 
-    if existing is not None and not regenerate:
-        stored = json.loads(existing.insights_json)
+    if (
+        existing is not None
+        and not regenerate
+        and not is_cache_stale_for_document(existing, document)
+    ):
+        stored = _extract_stored_payload(existing)
         return InsightsResponse(
             document_id=document.id,
             original_filename=document.original_filename,
@@ -178,10 +201,10 @@ def extract_document_insights(
             conclusions=stored.get("conclusions", []),
             named_entities=stored.get("named_entities", []),
             dates_and_numbers=stored.get("dates_and_numbers", []),
-            limitations_note=existing.limitations_note or limitations_note,
-            model=existing.model_name,
+            limitations_note=existing.get("limitations_note") or limitations_note,
+            model=str(existing["model_name"]),
             cached=True,
-            generated_at=existing.updated_at,
+            generated_at=existing["updated_at"],
         )
 
     client, active_model = get_or_create_chat_client(
@@ -200,39 +223,53 @@ def extract_document_insights(
             f"<source>\n{batch}\n</source>"
         )
         batch_payloads.append(
-            invoke_gemini_json(client, _INSIGHTS_SYSTEM_PROMPT, human_prompt)
+            await invoke_gemini_json_async(client, _INSIGHTS_SYSTEM_PROMPT, human_prompt)
         )
 
     normalized = _merge_insight_payloads(batch_payloads, valid_pages=valid_pages)
-    serialized = json.dumps(normalized)
     now = datetime.now(timezone.utc)
+    update_fields: dict[str, Any] = {
+        "owner_id": owner_id,
+        "insights": normalized,
+        "limitations_note": limitations_note,
+        "model_name": active_model,
+        "source_char_count": document.extracted_char_count,
+        "document_updated_at": document.updated_at,
+        "updated_at": now,
+    }
+    insert_defaults: dict[str, Any] = {
+        "_id": str(uuid4()),
+        "document_id": document.id,
+        "created_at": now,
+    }
 
     try:
-        if existing is not None:
-            existing.insights_json = serialized
-            existing.limitations_note = limitations_note
-            existing.model_name = active_model
-            existing.updated_at = now
-            record = existing
-        else:
-            record = DocumentInsight(
-                document_id=document.id,
-                owner_id=document.owner_id,
-                insights_json=serialized,
-                limitations_note=limitations_note,
-                model_name=active_model,
+        try:
+            saved_doc = await mongo_db[DOCUMENT_INSIGHTS_COLLECTION].find_one_and_update(
+                {"document_id": document.id},
+                {"$set": update_fields, "$setOnInsert": insert_defaults},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
             )
-            db.add(record)
-
-        db.commit()
-        db.refresh(record)
-    except SQLAlchemyError as exc:
-        db.rollback()
+        except DuplicateKeyError:
+            saved_doc = await mongo_db[DOCUMENT_INSIGHTS_COLLECTION].find_one_and_update(
+                {"document_id": document.id, "owner_id": owner_id},
+                {"$set": update_fields},
+                return_document=ReturnDocument.AFTER,
+            )
+    except PyMongoError as exc:
         raise AppException(
             message="Failed to persist extracted document insights.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_error",
+            code="database_unavailable",
         ) from exc
+
+    if saved_doc is None:
+        raise AppException(
+            message="Failed to retrieve saved document insights.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        )
 
     return InsightsResponse(
         document_id=document.id,
@@ -244,8 +281,8 @@ def extract_document_insights(
         conclusions=normalized["conclusions"],
         named_entities=normalized["named_entities"],
         dates_and_numbers=normalized["dates_and_numbers"],
-        limitations_note=record.limitations_note,
-        model=record.model_name,
+        limitations_note=saved_doc.get("limitations_note"),
+        model=str(saved_doc["model_name"]),
         cached=False,
-        generated_at=record.updated_at,
+        generated_at=saved_doc["updated_at"],
     )
