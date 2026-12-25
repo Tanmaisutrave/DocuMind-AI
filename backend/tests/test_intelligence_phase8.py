@@ -19,8 +19,10 @@ from app.main import create_application
 from app.models.document import Document, DocumentPage
 from app.models.intelligence import DocumentInsight, DocumentSummary, SuggestedQuestion
 from app.services.embedding_service import EmbeddingService
-from app.services.indexing_service import index_document
-from app.services.mysql_document_compat import delete_mysql_document_by_id
+from app.services.mysql_document_compat import (
+    delete_mysql_document_by_id,
+    index_document_mysql as index_document,
+)
 from app.services.summary_service import summarize_document
 
 
@@ -407,8 +409,8 @@ def test_multi_document_comparison_and_citations(
     monkeypatch.setattr(
         "app.services.comparison_service.semantic_search_documents",
         lambda **kwargs: __import__(
-            "app.services.indexing_service", fromlist=["semantic_search_documents"]
-        ).semantic_search_documents(
+            "app.services.mysql_document_compat", fromlist=["semantic_search_documents_mysql"]
+        ).semantic_search_documents_mysql(
             **{**kwargs, "embedding_service": embedder}
         ),
     )

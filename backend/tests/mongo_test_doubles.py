@@ -13,6 +13,8 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.database.indexes import (
+    COUNTERS_COLLECTION,
+    DOCUMENT_CHUNKS_COLLECTION,
     DOCUMENT_PAGES_COLLECTION,
     DOCUMENTS_COLLECTION,
     REVOKED_TOKENS_COLLECTION,
@@ -47,6 +49,8 @@ def _matches_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
             if "$ne" in val and doc.get(key) == val["$ne"]:
                 return False
             if "$in" in val and doc.get(key) not in val["$in"]:
+                return False
+            if "$gt" in val and not (doc.get(key) is not None and doc.get(key) > val["$gt"]):
                 return False
             if "$regex" in val:
                 flags = re.IGNORECASE if "i" in str(val.get("$options", "")) else 0
@@ -211,17 +215,29 @@ class InMemoryAsyncCollection:
         flt: dict[str, Any],
         update: dict[str, Any],
         return_document: Any = ReturnDocument.BEFORE,
+        upsert: bool = False,
     ) -> dict[str, Any] | None:
         self._maybe_fail()
         set_fields = update.get("$set", {})
+        inc_fields = update.get("$inc", {})
         for idx, doc in enumerate(self.docs):
             if _matches_filter(doc, flt):
                 before = deepcopy(doc)
                 candidate = deepcopy(doc)
                 candidate.update(deepcopy(set_fields))
+                for k, delta in inc_fields.items():
+                    candidate[k] = int(candidate.get(k, 0)) + int(delta)
                 self._check_uniques(candidate, ignore_id=doc.get("_id"))
                 self.docs[idx] = candidate
                 return deepcopy(candidate) if return_document == ReturnDocument.AFTER else before
+        if upsert:
+            candidate = deepcopy(flt)
+            candidate.update(deepcopy(set_fields))
+            for k, delta in inc_fields.items():
+                candidate[k] = int(candidate.get(k, 0)) + int(delta)
+            self._check_uniques(candidate)
+            self.docs.append(candidate)
+            return deepcopy(candidate) if return_document == ReturnDocument.AFTER else None
         return None
 
     async def update_one(self, flt: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
@@ -284,6 +300,11 @@ class InMemoryAsyncMongoDatabase:
                 DOCUMENT_PAGES_COLLECTION,
                 unique_fields=(("document_id", "page_number"),),
             ),
+            DOCUMENT_CHUNKS_COLLECTION: InMemoryAsyncCollection(
+                DOCUMENT_CHUNKS_COLLECTION,
+                unique_fields=("faiss_id", ("document_id", "chunk_index")),
+            ),
+            COUNTERS_COLLECTION: InMemoryAsyncCollection(COUNTERS_COLLECTION),
         }
 
     def __getitem__(self, name: str) -> InMemoryAsyncCollection:

@@ -53,6 +53,26 @@ class DocumentPageRecord(BaseModel):
     char_count: int
 
 
+class DocumentChunkRecord(BaseModel):
+    """Authoritative MongoDB document chunk record mapped 1:1 to a FAISS int64 ID."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    chunk_uid: str
+    document_id: str
+    owner_id: str
+    faiss_id: int
+    page_number: int
+    chunk_index: int
+    content: str
+    content_hash: str
+    char_count: int
+    embedding_model: str
+    created_at: datetime
+    updated_at: datetime
+
+
 class DocumentUploadResponse(BaseModel):
     """Response payload returned after uploading and processing a PDF."""
 

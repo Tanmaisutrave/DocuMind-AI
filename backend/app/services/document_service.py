@@ -17,13 +17,10 @@ from app.core.config import settings
 from app.core.exceptions import AppException
 from app.database.indexes import DOCUMENT_PAGES_COLLECTION, DOCUMENTS_COLLECTION
 from app.schemas.document import DocumentPageRecord, DocumentRecord
+from app.services.chunk_service import delete_chunks_by_document, list_raw_chunks_by_document
 from app.services.embedding_service import EmbeddingService
 from app.services.indexing_service import index_document
-from app.services.mysql_document_compat import (
-    cleanup_mysql_document_artifacts,
-    ensure_mysql_documents_for_legacy_services,
-    sync_mongo_document_indexing_status,
-)
+from app.services.mysql_document_compat import cleanup_mysql_document_artifacts
 from app.services.pdf_service import extract_pdf_content
 from app.services.storage_service import (
     remove_file_if_exists,
@@ -211,35 +208,18 @@ async def upload_and_process_document(
             code="database_unavailable",
         ) from exc
 
-    # M4 chunks/FAISS remain MySQL-backed until M4; trigger only when auto_index + MySQL active
-    if (
-        auto_index
-        and mysql_db is not None
-        and (embedding_service is not None or settings.is_gemini_configured)
-    ):
+    # Auto-index directly against MongoDB + FAISS (no MySQL dependency or dual write)
+    if auto_index and (embedding_service is not None or settings.is_gemini_configured):
         try:
-            await ensure_mysql_documents_for_legacy_services(
+            await index_document(
                 mongo_db=mongo_db,
-                mysql_db=mysql_db,
-                document_ids=[document_id],
+                document_id=document_id,
                 owner_id=owner_id,
-            )
-            await run_in_threadpool(
-                index_document,
-                mysql_db,
-                document_id,
-                owner_id,
                 embedding_service=embedding_service,
             )
         except AppException:
-            # Keep extracted MongoDB document persisted with updated failed status so user can retry.
+            # Keep extracted MongoDB document persisted with failed status so user can retry.
             pass
-        await sync_mongo_document_indexing_status(
-            mongo_db=mongo_db,
-            mysql_db=mysql_db,
-            document_id=document_id,
-            owner_id=owner_id,
-        )
         refreshed = await mongo_db[DOCUMENTS_COLLECTION].find_one(
             {"_id": document_id, "owner_id": owner_id}
         )
@@ -379,8 +359,13 @@ async def delete_document_by_id(
     relative_file_path = str(doc["file_path"])
     stored_filename = str(doc["stored_filename"])
 
-    # Delete MongoDB pages and metadata first (authoritative source of truth)
+    # Collect authoritative MongoDB chunk FAISS IDs before removing records
+    raw_chunks = await list_raw_chunks_by_document(mongo_db, document_id, owner_id)
+    mongo_faiss_ids = [int(c["faiss_id"]) for c in raw_chunks if "faiss_id" in c]
+
+    # Delete MongoDB chunks, pages, and document metadata
     try:
+        await delete_chunks_by_document(mongo_db, document_id, owner_id)
         await mongo_db[DOCUMENT_PAGES_COLLECTION].delete_many(
             {"document_id": document_id, "owner_id": owner_id}
         )
@@ -407,10 +392,10 @@ async def delete_document_by_id(
             code="database_unavailable",
         ) from exc
 
-    chunk_ids: list[int] = []
+    mysql_chunk_ids: list[int] = []
     if mysql_db is not None:
         try:
-            chunk_ids = await run_in_threadpool(
+            mysql_chunk_ids = await run_in_threadpool(
                 cleanup_mysql_document_artifacts,
                 mysql_db,
                 document_id,
@@ -424,13 +409,22 @@ async def delete_document_by_id(
             )
             raise
 
+    all_faiss_ids = list(dict.fromkeys(mongo_faiss_ids + mysql_chunk_ids))
     removed_vectors = 0
-    if chunk_ids:
-        removed_vectors = await run_in_threadpool(
-            remove_vectors_from_index,
-            owner_id,
-            chunk_ids,
-        )
+    if all_faiss_ids:
+        try:
+            removed_vectors = await run_in_threadpool(
+                remove_vectors_from_index,
+                owner_id,
+                all_faiss_ids,
+            )
+        except AppException as exc:
+            logger.error(
+                "reconciliation_required operation=delete_document_faiss document_id=%s error=%s",
+                document_id,
+                exc.code,
+            )
+            raise
 
     # Guard against deleting a file referenced by another document record
     other_ref = None

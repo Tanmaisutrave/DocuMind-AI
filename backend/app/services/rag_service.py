@@ -21,7 +21,10 @@ from app.core.config import settings
 from app.core.exceptions import AppException, ConfigurationError
 from app.models.document import Document
 from app.services.embedding_service import EmbeddingService, _is_transient_api_error
-from app.services.indexing_service import SearchResultItem, semantic_search_documents
+from app.services.mysql_document_compat import (
+    SearchResultItem,
+    semantic_search_documents_mysql as semantic_search_documents,
+)
 
 RAG_SYSTEM_PROMPT = """You are DocuMind AI, a grounded document intelligence assistant.
 

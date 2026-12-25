@@ -18,7 +18,10 @@ from app.schemas.intelligence import (
     DocumentCompareResponse,
 )
 from app.services.embedding_service import EmbeddingService
-from app.services.indexing_service import SearchResultItem, semantic_search_documents
+from app.services.mysql_document_compat import (
+    SearchResultItem,
+    semantic_search_documents_mysql as semantic_search_documents,
+)
 from app.services.intelligence_utils import (
     get_or_create_chat_client,
     invoke_gemini_json,

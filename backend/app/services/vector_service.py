@@ -240,6 +240,75 @@ def add_vectors_to_index(
         return int(index.ntotal)
 
 
+def replace_vectors_in_index(
+    owner_id: str,
+    embedding_model: str,
+    remove_chunk_ids: Sequence[int],
+    add_chunk_ids: Sequence[int],
+    add_embeddings: Sequence[Sequence[float]],
+) -> int:
+    """Atomically replace stale vectors with new embeddings in one FAISS disk swap.
+
+    If vector validation or disk write fails, the previous on-disk index remains intact.
+    """
+    if len(add_chunk_ids) != len(add_embeddings):
+        raise AppException(
+            message="Chunk ID count does not match embedding vector count.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="vector_id_mismatch",
+        )
+    if not add_chunk_ids and not remove_chunk_ids:
+        return 0
+
+    vectors = _normalize_vectors(add_embeddings) if add_chunk_ids else None
+    dimension = int(vectors.shape[1]) if vectors is not None else None
+
+    with _get_owner_lock(owner_id):
+        index_path, meta_path = _index_paths(owner_id)
+        existing_index, existing_meta = load_owner_index(owner_id)
+
+        if existing_index is None:
+            if vectors is None or dimension is None:
+                return 0
+            index = faiss.IndexIDMap2(faiss.IndexFlatIP(dimension))
+            metadata = FaissIndexMetadata(
+                owner_id=owner_id,
+                embedding_model=embedding_model,
+                dimension=dimension,
+            )
+        else:
+            assert existing_meta is not None
+            if dimension is not None and existing_meta.dimension != dimension:
+                raise AppException(
+                    message=(
+                        f"Embedding dimension mismatch for owner '{owner_id}': "
+                        f"index expects {existing_meta.dimension}, got {dimension}."
+                    ),
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="embedding_dimension_mismatch",
+                )
+            if add_chunk_ids and existing_meta.embedding_model != embedding_model:
+                raise AppException(
+                    message=(
+                        f"Embedding model mismatch: index uses '{existing_meta.embedding_model}', "
+                        f"cannot mix '{embedding_model}' vectors in the same index."
+                    ),
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="embedding_model_mismatch",
+                )
+            index = existing_index
+            metadata = existing_meta
+
+        ids_to_remove = list(dict.fromkeys([int(cid) for cid in remove_chunk_ids] + [int(cid) for cid in add_chunk_ids]))
+        if ids_to_remove:
+            index.remove_ids(np.asarray(ids_to_remove, dtype=np.int64))
+        if vectors is not None and add_chunk_ids:
+            index.add_with_ids(vectors, np.asarray(add_chunk_ids, dtype=np.int64))
+
+        _write_index_atomically(index_path, meta_path, index, metadata)
+        return int(index.ntotal)
+
+
 def remove_vectors_from_index(
     owner_id: str,
     chunk_ids: Sequence[int],

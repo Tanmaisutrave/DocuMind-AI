@@ -1,13 +1,13 @@
 """Authenticated RAG chat and persistent chat history endpoints."""
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pymongo.asynchronous.database import AsyncDatabase
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.dependencies import get_current_owner_id
 from app.database.connection import get_db
-from app.database.mongo import get_mongo_database
+from app.database.mongo import get_mongo_database, resolve_optional_mongo_database
 from app.schemas.chat import (
     ChatAskAllRequest,
     ChatAskRequest,
@@ -31,6 +31,7 @@ from app.services.chat_history_service import (
     rename_chat_session,
     send_session_message,
 )
+from app.services.mysql_document_compat import ensure_mysql_documents_for_legacy_services
 from app.services.rag_service import RagAnswerResult, RagService
 
 router = APIRouter(prefix="/chat", tags=["RAG Chat"])
@@ -67,12 +68,21 @@ def _to_chat_response(result: RagAnswerResult) -> ChatAskResponse:
 )
 async def ask_selected_documents(
     payload: ChatAskRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     rag_service: RagService = Depends(get_rag_service),
 ) -> ChatAskResponse:
     """Retrieve passages from selected documents and generate a grounded Gemini answer."""
-    result = rag_service.answer_question(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=payload.document_ids,
+        owner_id=owner_id,
+    )
+    result = await run_in_threadpool(
+        rag_service.answer_question,
         db=db,
         question=payload.question,
         owner_id=owner_id,
@@ -90,12 +100,22 @@ async def ask_selected_documents(
 )
 async def ask_all_documents(
     payload: ChatAskAllRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     rag_service: RagService = Depends(get_rag_service),
 ) -> ChatAskResponse:
     """Retrieve passages across all owner-accessible indexed PDFs and answer with citations."""
-    result = rag_service.answer_question(
+    mongo_db = await resolve_optional_mongo_database(request)
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=None,
+        owner_id=owner_id,
+        sync_all_indexed=True,
+    )
+    result = await run_in_threadpool(
+        rag_service.answer_question,
         db=db,
         question=payload.question,
         owner_id=owner_id,
@@ -206,12 +226,23 @@ async def delete_session_endpoint(
 async def send_session_message_endpoint(
     session_id: str,
     payload: ChatSessionMessageRequest,
+    request: Request,
     db: Session = Depends(get_db),
     owner_id: str = Depends(get_current_owner_id),
     rag_service: RagService = Depends(get_rag_service),
 ) -> ChatSessionMessageResponse:
     """Save user question, run grounded RAG, save assistant reply & citations, and return result."""
-    return send_session_message(
+    mongo_db = await resolve_optional_mongo_database(request)
+    effective_ask_all = payload.ask_all or not payload.document_ids
+    await ensure_mysql_documents_for_legacy_services(
+        mongo_db=mongo_db,
+        mysql_db=db,
+        document_ids=None if effective_ask_all else payload.document_ids,
+        owner_id=owner_id,
+        sync_all_indexed=effective_ask_all,
+    )
+    return await run_in_threadpool(
+        send_session_message,
         db=db,
         session_id=session_id,
         owner_id=owner_id,

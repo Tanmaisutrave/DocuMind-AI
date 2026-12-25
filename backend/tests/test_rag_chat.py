@@ -18,7 +18,7 @@ from app.database.connection import get_db
 from app.main import create_application
 from app.models.document import Document, DocumentChunk, DocumentPage
 from app.services.embedding_service import EmbeddingService
-from app.services.indexing_service import index_document
+from app.services.mysql_document_compat import index_document_mysql as index_document
 from app.services.rag_service import RagService
 
 

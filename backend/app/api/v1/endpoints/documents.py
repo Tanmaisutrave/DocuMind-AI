@@ -41,10 +41,7 @@ from app.services.document_service import (
 )
 from app.services.indexing_service import index_document, semantic_search_documents
 from app.services.insights_service import extract_document_insights
-from app.services.mysql_document_compat import (
-    ensure_mysql_documents_for_legacy_services,
-    sync_mongo_document_indexing_status,
-)
+from app.services.mysql_document_compat import ensure_mysql_documents_for_legacy_services
 from app.services.rag_service import ChatModelClient
 from app.services.suggested_questions_service import generate_suggested_questions
 from app.services.summary_service import summarize_document
@@ -70,7 +67,6 @@ async def upload_document(
         description="Automatically chunk and index into FAISS when Gemini API key is configured.",
     ),
     mongo_db: AsyncDatabase = Depends(get_mongo_database),
-    mysql_db: Session | None = Depends(get_optional_mysql_db),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentUploadResponse:
     """Validate, store, extract text/pages with PyPDF, and persist metadata to MongoDB."""
@@ -79,7 +75,6 @@ async def upload_document(
         upload_file=file,
         owner_id=owner_id,
         auto_index=auto_index,
-        mysql_db=mysql_db,
     )
     return DocumentUploadResponse(
         success=True,
@@ -126,13 +121,12 @@ async def compare_uploaded_documents(
 )
 async def search_documents(
     payload: SemanticSearchRequest,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> SemanticSearchResponse:
-    """Query FAISS vector storage and return ranked passages with PDF page provenance."""
-    model_name, matches = await run_in_threadpool(
-        semantic_search_documents,
-        db=db,
+    """Query FAISS vector storage and return hydrated MongoDB chunks with PDF page provenance."""
+    model_name, matches = await semantic_search_documents(
+        mongo_db=mongo_db,
         query=payload.query,
         owner_id=owner_id,
         document_ids=payload.document_ids,
@@ -164,36 +158,20 @@ async def search_documents(
 )
 async def index_uploaded_document(
     document_id: str,
-    request: Request,
     force_reindex: bool = Query(
         default=False,
         description="Re-generate embeddings even if matching chunks are already indexed.",
     ),
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentIndexResponse:
-    """Split extracted PDF pages into chunks, generate Gemini embeddings, and update FAISS."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    """Split extracted MongoDB pages into chunks, embed via Gemini, and persist to MongoDB + FAISS."""
+    result = await index_document(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=[document_id],
-        owner_id=owner_id,
-    )
-    result = await run_in_threadpool(
-        index_document,
-        db=db,
         document_id=document_id,
         owner_id=owner_id,
         force_reindex=force_reindex,
     )
-    if mongo_db is not None:
-        await sync_mongo_document_indexing_status(
-            mongo_db=mongo_db,
-            mysql_db=db,
-            document_id=document_id,
-            owner_id=owner_id,
-        )
     msg = (
         "Document already indexed with current model and content; skipped repeated embedding."
         if result.skipped_repeated_embedding
