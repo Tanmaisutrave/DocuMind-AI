@@ -137,15 +137,24 @@ COLLECTION_INDEXES: Final[dict[str, list[IndexModel]]] = {
             [("owner_id", ASCENDING), ("updated_at", DESCENDING), ("created_at", DESCENDING)],
             name="ix_chat_sessions_owner_updated_created",
         ),
+        IndexModel(
+            [("owner_id", ASCENDING), ("created_at", DESCENDING)],
+            name="ix_chat_sessions_owner_created",
+        ),
     ],
     CHAT_MESSAGES_COLLECTION: [
         IndexModel(
-            [("session_id", ASCENDING), ("message_id", ASCENDING)],
-            name="ix_chat_messages_session_msg_id",
+            [("session_id", ASCENDING), ("created_at", ASCENDING), ("_id", ASCENDING)],
+            name="ix_chat_messages_session_created_id",
         ),
         IndexModel(
-            [("session_id", ASCENDING), ("created_at", ASCENDING)],
-            name="ix_chat_messages_session_created",
+            [
+                ("owner_id", ASCENDING),
+                ("session_id", ASCENDING),
+                ("created_at", ASCENDING),
+                ("_id", ASCENDING),
+            ],
+            name="ix_chat_messages_owner_session_created_id",
         ),
         IndexModel(
             [("owner_id", ASCENDING)],

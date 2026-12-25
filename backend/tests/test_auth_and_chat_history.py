@@ -1,9 +1,11 @@
 """Automated tests for Phase 9: User Auth, JWT/Cookie Security, Ownership Isolation, and Chat History."""
 
+import asyncio
 from collections.abc import Generator
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
@@ -16,15 +18,21 @@ from app.core.config import settings
 from app.core.security import create_access_token
 from app.database.base import Base
 from app.database.connection import get_db
-from app.database.indexes import REVOKED_TOKENS_COLLECTION, USERS_COLLECTION
+from app.database.indexes import (
+    CHAT_MESSAGES_COLLECTION,
+    CHAT_SESSIONS_COLLECTION,
+    DOCUMENT_CHUNKS_COLLECTION,
+    DOCUMENT_PAGES_COLLECTION,
+    DOCUMENTS_COLLECTION,
+    REVOKED_TOKENS_COLLECTION,
+    USERS_COLLECTION,
+)
 from app.database.mongo import get_mongo_database
 from app.main import create_application
-from app.models.chat import ChatMessage, ChatSession
-from app.models.document import Document, DocumentChunk, DocumentPage
 from app.models.user import User
 from app.services.auth_service import reset_login_rate_limits
 from app.services.embedding_service import EmbeddingService
-from app.services.mysql_document_compat import index_document_mysql as index_document
+from app.services.indexing_service import index_document
 from app.services.rag_service import RagService
 from tests.mongo_test_doubles import InMemoryAsyncMongoDatabase
 
@@ -105,9 +113,15 @@ def auth_env(
         query_client=DeterministicAuthEmbedder(),
     )
 
+    fake_mongo = InMemoryAsyncMongoDatabase()
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+
     def _latest_chunk_ids() -> list[int]:
-        rows = db.execute(select(DocumentChunk.id)).scalars().all()
-        return [int(r) for r in rows]
+        return [
+            int(doc["faiss_id"])
+            for doc in fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
+            if "faiss_id" in doc
+        ]
 
     rag = RagService(
         chat_model_name="gemini-3.6-flash",
@@ -115,9 +129,6 @@ def auth_env(
         embedding_service=embedder,
         chat_client=MockAuthChatClient(_latest_chunk_ids),
     )
-
-    fake_mongo = InMemoryAsyncMongoDatabase()
-    monkeypatch.setattr(settings, "MONGODB_URI", "")
 
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db
@@ -154,42 +165,60 @@ def _register_and_login(
 
 
 def _seed_user_indexed_doc(
-    db: Session,
+    fake_mongo: InMemoryAsyncMongoDatabase,
     upload_dir: Path,
     owner_id: str,
     doc_id: str,
     filename: str,
     page_num: int,
     text: str,
-) -> Document:
+) -> str:
     stored = f"{doc_id}.pdf"
     (upload_dir / stored).write_bytes(b"%PDF-1.4\n%test")
-    doc = Document(
-        id=doc_id,
-        owner_id=owner_id,
-        original_filename=filename,
-        stored_filename=stored,
-        file_path=stored,
-        mime_type="application/pdf",
-        file_size=256,
-        page_count=1,
-        extracted_char_count=len(text),
-        processing_status="processed",
-        embedding_status="pending",
-        pages=[DocumentPage(page_number=page_num, content=text, char_count=len(text))],
+    now = datetime.now(timezone.utc)
+    asyncio.run(
+        fake_mongo[DOCUMENTS_COLLECTION].insert_one(
+            {
+                "_id": doc_id,
+                "owner_id": owner_id,
+                "original_filename": filename,
+                "stored_filename": stored,
+                "file_path": stored,
+                "mime_type": "application/pdf",
+                "file_size": 256,
+                "page_count": 1,
+                "extracted_char_count": len(text),
+                "processing_status": "processed",
+                "embedding_status": "pending",
+                "embedding_model": None,
+                "chunk_count": 0,
+                "error_message": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
     )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
+    asyncio.run(
+        fake_mongo[DOCUMENT_PAGES_COLLECTION].insert_one(
+            {
+                "_id": str(uuid4()),
+                "document_id": doc_id,
+                "owner_id": owner_id,
+                "page_number": page_num,
+                "content": text,
+                "char_count": len(text),
+                "created_at": now,
+            }
+        )
+    )
 
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicAuthEmbedder(),
         query_client=DeterministicAuthEmbedder(),
     )
-    index_document(db, doc.id, owner_id=owner_id, embedding_service=embedder)
-    db.refresh(doc)
-    return doc
+    asyncio.run(index_document(fake_mongo, doc_id, owner_id=owner_id, embedding_service=embedder))
+    return doc_id
 
 
 def test_registration_duplicate_email_hashing_and_login(
@@ -327,7 +356,7 @@ def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
     auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Enforces user isolation across documents, FAISS, RAG, and persistent chat history."""
-    client, db, upload_dir, faiss_dir, _fake_mongo = auth_env
+    client, _db, upload_dir, faiss_dir, fake_mongo = auth_env
     alice, alice_token = _register_and_login(client, "Alice Owner", "alice@domain.com")
     client.cookies.clear()
     bob, bob_token = _register_and_login(client, "Bob Other", "bob@domain.com")
@@ -336,8 +365,8 @@ def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
     alice_headers = {"Authorization": f"Bearer {alice_token}"}
     bob_headers = {"Authorization": f"Bearer {bob_token}"}
 
-    alice_doc = _seed_user_indexed_doc(
-        db,
+    alice_doc_id = _seed_user_indexed_doc(
+        fake_mongo,
         upload_dir,
         owner_id=alice["id"],
         doc_id="99991111-1111-1111-1111-111111111111",
@@ -349,23 +378,23 @@ def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
 
     # Bob cannot list, read, stream, delete, or RAG-query Alice's document
     assert client.get("/api/v1/documents", headers=bob_headers).json()["total"] == 0
-    assert client.get(f"/api/v1/documents/{alice_doc.id}", headers=bob_headers).status_code == 404
-    assert client.get(f"/api/v1/documents/{alice_doc.id}/file", headers=bob_headers).status_code == 404
-    assert client.delete(f"/api/v1/documents/{alice_doc.id}", headers=bob_headers).status_code == 404
+    assert client.get(f"/api/v1/documents/{alice_doc_id}", headers=bob_headers).status_code == 404
+    assert client.get(f"/api/v1/documents/{alice_doc_id}/file", headers=bob_headers).status_code == 404
+    assert client.delete(f"/api/v1/documents/{alice_doc_id}", headers=bob_headers).status_code == 404
     assert client.post(
         "/api/v1/chat/ask",
-        json={"question": "What is in Alice's notes?", "document_ids": [alice_doc.id]},
+        json={"question": "What is in Alice's notes?", "document_ids": [alice_doc_id]},
         headers=bob_headers,
     ).status_code == 404
 
     # Alice can run /chat/ask directly with her authenticated identity
     r_ask = client.post(
         "/api/v1/chat/ask",
-        json={"question": "How does FAISS security help?", "document_ids": [alice_doc.id]},
+        json={"question": "How does FAISS security help?", "document_ids": [alice_doc_id]},
         headers=alice_headers,
     )
     assert r_ask.status_code == 200
-    assert r_ask.json()["citations"][0]["document_id"] == alice_doc.id
+    assert r_ask.json()["citations"][0]["document_id"] == alice_doc_id
     assert r_ask.json()["citations"][0]["page_number"] == 3
 
     # Alice creates a persistent chat session and sends a message
@@ -378,7 +407,7 @@ def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
         f"/api/v1/chat/sessions/{session_id}/messages",
         json={
             "question": "What improves neural accuracy in Alice's notes?",
-            "document_ids": [alice_doc.id],
+            "document_ids": [alice_doc_id],
         },
         headers=alice_headers,
     )
@@ -428,8 +457,11 @@ def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
     assert r_list.json()["total"] == 1
     assert r_list.json()["items"][0]["title"] == "Alice Security Research"
 
-    # Delete session cascades to ChatMessage rows
+    # Delete session cascades to ChatMessage documents in MongoDB
     r_del = client.delete(f"/api/v1/chat/sessions/{session_id}", headers=alice_headers)
     assert r_del.status_code == 200
-    assert db.execute(select(ChatSession).where(ChatSession.id == session_id)).scalar_one_or_none() is None
-    assert db.execute(select(ChatMessage).where(ChatMessage.session_id == session_id)).scalars().all() == []
+    assert asyncio.run(fake_mongo[CHAT_SESSIONS_COLLECTION].find_one({"_id": session_id})) is None
+    assert (
+        asyncio.run(fake_mongo[CHAT_MESSAGES_COLLECTION].count_documents({"session_id": session_id}))
+        == 0
+    )

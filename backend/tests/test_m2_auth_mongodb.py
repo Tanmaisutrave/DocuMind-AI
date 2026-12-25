@@ -275,11 +275,8 @@ def test_existing_mongo_user_without_mysql_mirror_creates_chat_session_and_sync_
     ensure_mysql_user_mirror(mysql_db, user_doc)
     ensure_mysql_user_mirror(mysql_db, user_doc)
 
-    # Delete mirror again to prove POST /chat/sessions reconciles missing mirror dynamically
-    row = mysql_db.execute(select(User).where(User.id == mongo_uid)).scalar_one()
-    mysql_db.delete(row)
-    mysql_db.commit()
-
+    # After M5, POST /chat/sessions uses MongoDB directly without requiring MySQL sync,
+    # while M2's ensure_mysql_user_mirror remains available for legacy MySQL FK compatibility.
     login = client.post(
         "/api/v1/auth/login",
         json={"email": "existing.mongo@example.com", "password": "MongoExisting!123"},
@@ -294,8 +291,14 @@ def test_existing_mongo_user_without_mysql_mirror_creates_chat_session_and_sync_
         headers={"Authorization": f"Bearer {token}"},
     )
     assert sess.status_code == 201
+
+    # Explicitly verify M2 transitional MySQL mirror + legacy MySQL ChatSession FK compat
+    ensure_mysql_user_mirror(mysql_db, user_doc)
     mirrored = mysql_db.execute(select(User).where(User.id == mongo_uid)).scalar_one()
     assert mirrored.hashed_password == hashed
+    legacy_sess = ChatSession(owner_id=mongo_uid, title="Legacy MySQL Compat")
+    mysql_db.add(legacy_sess)
+    mysql_db.commit()
     assert mysql_db.execute(
         select(ChatSession).where(ChatSession.owner_id == mongo_uid)
     ).scalar_one()

@@ -83,6 +83,7 @@ class ChatSessionCreateRequest(BaseModel):
     """Request payload to create a persistent chat session."""
 
     title: str | None = Field(default=None, max_length=200)
+    document_ids: list[str] | None = Field(default=None, max_length=50)
 
     @field_validator("title")
     @classmethod
@@ -92,6 +93,14 @@ class ChatSessionCreateRequest(BaseModel):
             return None
         cleaned = " ".join(value.split())
         return cleaned or None
+
+    @field_validator("document_ids")
+    @classmethod
+    def check_document_ids(cls, value: list[str] | None) -> list[str] | None:
+        """Validate optional document scope when provided."""
+        if value is None:
+            return None
+        return _clean_document_ids(value)
 
 
 class ChatSessionRenameRequest(BaseModel):
@@ -114,10 +123,12 @@ class ChatSessionSummary(BaseModel):
 
     id: str
     title: str
+    document_ids: list[str] = Field(default_factory=list)
     message_count: int = 0
     last_message_preview: str | None = None
     created_at: datetime
     updated_at: datetime
+    last_activity_at: datetime | None = None
 
 
 class ChatSessionListResponse(BaseModel):
@@ -130,21 +141,25 @@ class ChatSessionListResponse(BaseModel):
 class ChatMessageItem(BaseModel):
     """Persisted user or assistant chat message."""
 
-    id: int
+    id: str | int
     session_id: str
     role: Literal["user", "assistant"]
     content: str
     citations: list[CitationItem] = Field(default_factory=list)
+    document_ids: list[str] = Field(default_factory=list)
     model_name: str | None = None
     insufficient_context: bool = False
     created_at: datetime
 
 
 class ChatSessionDetailResponse(BaseModel):
-    """Full conversation metadata and ordered message history."""
+    """Full conversation metadata and paginated ordered message history."""
 
     session: ChatSessionSummary
     messages: list[ChatMessageItem]
+    total_messages: int = 0
+    limit: int = 100
+    offset: int = 0
 
 
 class ChatSessionDeleteResponse(BaseModel):

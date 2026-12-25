@@ -17,6 +17,7 @@ from app.core.config import Settings, settings
 from app.core.exceptions import AppException
 from app.database.base import Base
 from app.database.connection import get_db
+from app.database.indexes import DOCUMENT_CHUNKS_COLLECTION
 from app.database.mongo import get_mongo_database
 from app.main import create_application
 from app.models.document import DocumentChunk
@@ -49,8 +50,9 @@ class DeterministicE2EEmbedder:
 class DeterministicE2EChatClient:
     """Routes mock Gemini JSON payloads according to prompt intent."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session, fake_mongo: InMemoryAsyncMongoDatabase | None = None) -> None:
         self.db = db
+        self.fake_mongo = fake_mongo
 
     def invoke(self, messages) -> AIMessage:
         sys_text = str(messages[0].content)
@@ -132,9 +134,17 @@ class DeterministicE2EChatClient:
             )
 
         # Default: RAG QA prompt
-        chunk_ids = [
-            int(r) for r in self.db.execute(select(DocumentChunk.id)).scalars().all()
-        ]
+        chunk_ids: list[int] = []
+        if self.fake_mongo is not None:
+            chunk_ids = [
+                int(d["faiss_id"])
+                for d in self.fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
+                if "faiss_id" in d
+            ]
+        if not chunk_ids:
+            chunk_ids = [
+                int(r) for r in self.db.execute(select(DocumentChunk.id)).scalars().all()
+            ]
         if "Page" in human_text or "<source" in human_text:
             return AIMessage(
                 content=json.dumps(
@@ -249,12 +259,15 @@ def test_complete_20_step_authenticated_user_journey(
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
 
+    fake_mongo = InMemoryAsyncMongoDatabase()
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
+
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicE2EEmbedder(),
         query_client=DeterministicE2EEmbedder(),
     )
-    chat_double = DeterministicE2EChatClient(db)
+    chat_double = DeterministicE2EChatClient(db, fake_mongo=fake_mongo)
     rag = RagService(
         chat_model_name="gemini-3.6-flash",
         similarity_threshold=0.1,
@@ -267,9 +280,6 @@ def test_complete_20_step_authenticated_user_journey(
         "app.services.indexing_service.EmbeddingService",
         lambda *a, **kw: embedder,
     )
-
-    fake_mongo = InMemoryAsyncMongoDatabase()
-    monkeypatch.setattr(settings, "MONGODB_URI", "")
 
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db

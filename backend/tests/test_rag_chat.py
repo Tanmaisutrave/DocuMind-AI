@@ -1,25 +1,30 @@
-"""Automated tests for the grounded RAG question-answering engine and /chat API endpoints."""
+"""Automated tests for the MongoDB-backed grounded RAG QA engine and /chat/ask endpoints."""
 
+import asyncio
 from collections.abc import Generator
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 import pytest
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.endpoints.chat import get_rag_service
 from app.core.config import settings
 from app.core.dependencies import get_current_owner_id
-from app.database.base import Base
-from app.database.connection import get_db
+from app.database.indexes import (
+    DOCUMENT_CHUNKS_COLLECTION,
+    DOCUMENT_PAGES_COLLECTION,
+    DOCUMENTS_COLLECTION,
+)
+from app.database.mongo import get_mongo_database
 from app.main import create_application
-from app.models.document import Document, DocumentChunk, DocumentPage
 from app.services.embedding_service import EmbeddingService
-from app.services.mysql_document_compat import index_document_mysql as index_document
+from app.services.indexing_service import index_document
 from app.services.rag_service import RagService
+from tests.mongo_test_doubles import InMemoryAsyncMongoDatabase
 
 
 class DeterministicRagEmbedder:
@@ -31,7 +36,7 @@ class DeterministicRagEmbedder:
         "extraction",
         "faiss",
         "cosine",
-        "mysql",
+        "mongodb",
         "gemini",
         "security",
         "quantum",
@@ -92,9 +97,8 @@ class MockGeminiChatClient:
 def rag_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> Generator[tuple[Session, Path, Path], None, None]:
-    """Isolated SQLAlchemy session, persistent upload dir, and FAISS dir."""
-    db_file = tmp_path / "test_rag.db"
+) -> Generator[tuple[InMemoryAsyncMongoDatabase, Path, Path], None, None]:
+    """Isolated async MongoDB test double, persistent upload dir, and FAISS dir."""
     upload_dir = tmp_path / "uploads"
     faiss_dir = tmp_path / "faiss"
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -104,24 +108,14 @@ def rag_env(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
     monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "MONGODB_URI", "")
 
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
-
-    db = SessionLocal()
-    try:
-        yield db, upload_dir, faiss_dir
-    finally:
-        db.close()
-        engine.dispose()
+    fake_mongo = InMemoryAsyncMongoDatabase()
+    yield fake_mongo, upload_dir, faiss_dir
 
 
 def _seed_document(
-    db: Session,
+    mongo_db: InMemoryAsyncMongoDatabase,
     upload_dir: Path,
     doc_id: str,
     filename: str,
@@ -129,30 +123,49 @@ def _seed_document(
     owner_id: str = "default",
     index_it: bool = True,
     embed_service: EmbeddingService | None = None,
-) -> Document:
+) -> str:
     stored = f"{doc_id}.pdf"
     (upload_dir / stored).write_bytes(b"%PDF-1.4\n%test")
+    now = datetime.now(timezone.utc)
 
-    doc = Document(
-        id=doc_id,
-        owner_id=owner_id,
-        original_filename=filename,
-        stored_filename=stored,
-        file_path=stored,
-        mime_type="application/pdf",
-        file_size=256,
-        page_count=len(pages),
-        extracted_char_count=sum(len(t) for _, t in pages),
-        processing_status="processed",
-        embedding_status="pending",
-        pages=[
-            DocumentPage(page_number=pnum, content=text, char_count=len(text))
-            for pnum, text in pages
-        ],
+    asyncio.run(
+        mongo_db[DOCUMENTS_COLLECTION].insert_one(
+            {
+                "_id": doc_id,
+                "owner_id": owner_id,
+                "original_filename": filename,
+                "stored_filename": stored,
+                "file_path": stored,
+                "mime_type": "application/pdf",
+                "file_size": 256,
+                "page_count": len(pages),
+                "extracted_char_count": sum(len(t) for _, t in pages),
+                "processing_status": "processed",
+                "embedding_status": "pending",
+                "embedding_model": None,
+                "chunk_count": 0,
+                "error_message": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
     )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
+    asyncio.run(
+        mongo_db[DOCUMENT_PAGES_COLLECTION].insert_many(
+            [
+                {
+                    "_id": str(uuid4()),
+                    "document_id": doc_id,
+                    "owner_id": owner_id,
+                    "page_number": pnum,
+                    "content": text,
+                    "char_count": len(text),
+                    "created_at": now,
+                }
+                for pnum, text in pages
+            ]
+        )
+    )
 
     if index_it:
         svc = embed_service or EmbeddingService(
@@ -160,36 +173,35 @@ def _seed_document(
             document_client=DeterministicRagEmbedder(),
             query_client=DeterministicRagEmbedder(),
         )
-        index_document(db, doc.id, owner_id=owner_id, embedding_service=svc)
-        db.refresh(doc)
+        asyncio.run(index_document(mongo_db, doc_id, owner_id=owner_id, embedding_service=svc))
 
-    return doc
+    return doc_id
 
 
 def _build_test_client(
-    db: Session,
+    mongo_db: InMemoryAsyncMongoDatabase,
     rag_service: RagService,
     owner_id: str = "default",
 ) -> TestClient:
     app = create_application()
-    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_mongo_database] = lambda: mongo_db
     app.dependency_overrides[get_current_owner_id] = lambda: owner_id
     app.dependency_overrides[get_rag_service] = lambda: rag_service
     return TestClient(app)
 
 
 def test_rag_ask_returns_grounded_answer_and_verified_citations(
-    rag_env: tuple[Session, Path, Path],
+    rag_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """RAG answers using retrieved chunks and maps citations strictly to real PDF pages."""
-    db, upload_dir, _ = rag_env
+    mongo_db, upload_dir, _ = rag_env
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicRagEmbedder(),
         query_client=DeterministicRagEmbedder(),
     )
-    doc = _seed_document(
-        db,
+    doc_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="aaaa1111-1111-1111-1111-111111111111",
         filename="ml_research.pdf",
@@ -200,18 +212,19 @@ def test_rag_ask_returns_grounded_answer_and_verified_citations(
         embed_service=embedder,
     )
 
-    page3_chunk = db.execute(
-        select(DocumentChunk).where(
-            DocumentChunk.document_id == doc.id,
-            DocumentChunk.page_number == 3,
+    page3_chunk = asyncio.run(
+        mongo_db[DOCUMENT_CHUNKS_COLLECTION].find_one(
+            {"document_id": doc_id, "page_number": 3}
         )
-    ).scalar_one()
+    )
+    assert page3_chunk is not None
+    page3_faiss_id = int(page3_chunk["faiss_id"])
 
     mock_chat = MockGeminiChatClient(
         response_factory=lambda _msgs: {
             "answer": "Automated feature extraction improved accuracy by 15%.",
-            # Includes 1 valid chunk ID + 1 hallucinated chunk ID (999999) that must be ignored
-            "cited_chunk_ids": [page3_chunk.id, 999999],
+            # Includes 1 valid chunk faiss_id + 1 hallucinated chunk ID (999999) that must be ignored
+            "cited_chunk_ids": [page3_faiss_id, 999999],
             "insufficient_context": False,
         }
     )
@@ -222,12 +235,12 @@ def test_rag_ask_returns_grounded_answer_and_verified_citations(
         chat_client=mock_chat,
     )
 
-    with _build_test_client(db, rag) as client:
+    with _build_test_client(mongo_db, rag) as client:
         resp = client.post(
             "/api/v1/chat/ask",
             json={
                 "question": "How did feature extraction impact accuracy?",
-                "document_ids": [doc.id],
+                "document_ids": [doc_id],
                 "top_k": 3,
             },
         )
@@ -248,47 +261,46 @@ def test_rag_ask_returns_grounded_answer_and_verified_citations(
     assert len(data["citations"]) == 1
 
     cit = data["citations"][0]
-    assert cit["document_id"] == doc.id
+    assert cit["document_id"] == doc_id
     assert cit["original_filename"] == "ml_research.pdf"
     assert cit["page_number"] == 3
-    assert cit["chunk_id"] == page3_chunk.id
+    assert cit["chunk_id"] == page3_faiss_id
     assert "15 percent" in cit["relevant_excerpt"]
 
 
 def test_rag_multi_document_and_ask_all_retrieval(
-    rag_env: tuple[Session, Path, Path],
+    rag_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Ask-all and multi-doc queries retrieve chunks from multiple PDFs with distinct citations."""
-    db, upload_dir, _ = rag_env
+    mongo_db, upload_dir, _ = rag_env
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicRagEmbedder(),
         query_client=DeterministicRagEmbedder(),
     )
 
-    doc1 = _seed_document(
-        db,
+    doc1_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="bbbb1111-1111-1111-1111-111111111111",
         filename="vector_store.pdf",
         pages=[(2, "FAISS cosine similarity searches dense vectors quickly.")],
         embed_service=embedder,
     )
-    doc2 = _seed_document(
-        db,
+    doc2_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="bbbb2222-2222-2222-2222-222222222222",
         filename="db_design.pdf",
-        pages=[(4, "MySQL stores relational metadata and document provenance.")],
+        pages=[(4, "MongoDB stores document metadata and chunk provenance.")],
         embed_service=embedder,
     )
 
-    chunks = db.execute(select(DocumentChunk)).scalars().all()
-    all_chunk_ids = [c.id for c in chunks]
+    all_chunk_ids = [int(c["faiss_id"]) for c in mongo_db[DOCUMENT_CHUNKS_COLLECTION].docs]
 
     mock_chat = MockGeminiChatClient(
         response_factory=lambda _msgs: {
-            "answer": "FAISS handles cosine vector lookup while MySQL stores metadata.",
+            "answer": "FAISS handles cosine vector lookup while MongoDB stores metadata.",
             "cited_chunk_ids": all_chunk_ids,
             "insufficient_context": False,
         }
@@ -300,40 +312,40 @@ def test_rag_multi_document_and_ask_all_retrieval(
         chat_client=mock_chat,
     )
 
-    with _build_test_client(db, rag) as client:
+    with _build_test_client(mongo_db, rag) as client:
         resp_multi = client.post(
             "/api/v1/chat/ask",
             json={
-                "question": "How do FAISS cosine search and MySQL work together?",
-                "document_ids": [doc1.id, doc2.id],
+                "question": "How do FAISS cosine search and MongoDB work together?",
+                "document_ids": [doc1_id, doc2_id],
                 "top_k": 5,
             },
         )
         assert resp_multi.status_code == 200
         cited_docs = {c["document_id"] for c in resp_multi.json()["citations"]}
-        assert cited_docs == {doc1.id, doc2.id}
+        assert cited_docs == {doc1_id, doc2_id}
 
         resp_all = client.post(
             "/api/v1/chat/ask-all",
-            json={"question": "Summarize FAISS cosine and MySQL roles", "top_k": 5},
+            json={"question": "Summarize FAISS cosine and MongoDB roles", "top_k": 5},
         )
         assert resp_all.status_code == 200
         assert resp_all.json()["insufficient_context"] is False
-        assert {c["document_id"] for c in resp_all.json()["citations"]} == {doc1.id, doc2.id}
+        assert {c["document_id"] for c in resp_all.json()["citations"]} == {doc1_id, doc2_id}
 
 
 def test_rag_insufficient_context_skips_or_flags_correctly(
-    rag_env: tuple[Session, Path, Path],
+    rag_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Low-similarity queries return insufficient_context=True without invoking Gemini."""
-    db, upload_dir, _ = rag_env
+    mongo_db, upload_dir, _ = rag_env
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicRagEmbedder(),
         query_client=DeterministicRagEmbedder(),
     )
-    doc = _seed_document(
-        db,
+    doc_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="cccc1111-1111-1111-1111-111111111111",
         filename="ml_only.pdf",
@@ -349,12 +361,12 @@ def test_rag_insufficient_context_skips_or_flags_correctly(
         chat_client=mock_chat,
     )
 
-    with _build_test_client(db, rag) as client:
+    with _build_test_client(mongo_db, rag) as client:
         resp = client.post(
             "/api/v1/chat/ask",
             json={
                 "question": "What are the quantum astrophysics equations?",
-                "document_ids": [doc.id],
+                "document_ids": [doc_id],
             },
         )
 
@@ -363,23 +375,22 @@ def test_rag_insufficient_context_skips_or_flags_correctly(
     assert data["insufficient_context"] is True
     assert data["retrieved_chunks_count"] == 0
     assert data["citations"] == []
-    # Gemini chat should not be called when similarity threshold filters out all chunks
     assert len(mock_chat.calls) == 0
 
 
 def test_rag_handles_unindexed_invalid_and_cross_owner_documents(
-    rag_env: tuple[Session, Path, Path],
+    rag_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Rejects unindexed documents, invalid IDs, and cross-owner document access."""
-    db, upload_dir, _ = rag_env
+    mongo_db, upload_dir, _ = rag_env
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicRagEmbedder(),
         query_client=DeterministicRagEmbedder(),
     )
 
-    unindexed_doc = _seed_document(
-        db,
+    unindexed_doc_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="dddd1111-1111-1111-1111-111111111111",
         filename="pending.pdf",
@@ -387,8 +398,8 @@ def test_rag_handles_unindexed_invalid_and_cross_owner_documents(
         owner_id="user_alpha",
         index_it=False,
     )
-    beta_doc = _seed_document(
-        db,
+    beta_doc_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="dddd2222-2222-2222-2222-222222222222",
         filename="beta_private.pdf",
@@ -404,11 +415,11 @@ def test_rag_handles_unindexed_invalid_and_cross_owner_documents(
         chat_client=MockGeminiChatClient(),
     )
 
-    with _build_test_client(db, rag, owner_id="user_alpha") as client:
+    with _build_test_client(mongo_db, rag, owner_id="user_alpha") as client:
         # Unindexed doc -> 422
         r_unindexed = client.post(
             "/api/v1/chat/ask",
-            json={"question": "Hello?", "document_ids": [unindexed_doc.id]},
+            json={"question": "Hello?", "document_ids": [unindexed_doc_id]},
         )
         assert r_unindexed.status_code == 422
         assert r_unindexed.json()["error"]["code"] == "documents_not_indexed"
@@ -424,7 +435,7 @@ def test_rag_handles_unindexed_invalid_and_cross_owner_documents(
         # Cross-owner access to user_beta's doc -> 404 (owner isolation)
         r_cross = client.post(
             "/api/v1/chat/ask",
-            json={"question": "What is beta's secret?", "document_ids": [beta_doc.id]},
+            json={"question": "What is beta's secret?", "document_ids": [beta_doc_id]},
         )
         assert r_cross.status_code == 404
         assert r_cross.json()["error"]["code"] == "document_not_found"
@@ -439,17 +450,17 @@ def test_rag_handles_unindexed_invalid_and_cross_owner_documents(
 
 
 def test_rag_gemini_retry_failure_and_prompt_injection_hardening(
-    rag_env: tuple[Session, Path, Path],
+    rag_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Retries transient 429 failures, handles exhausted rate limits, and escapes source tags."""
-    db, upload_dir, _ = rag_env
+    mongo_db, upload_dir, _ = rag_env
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
         document_client=DeterministicRagEmbedder(),
         query_client=DeterministicRagEmbedder(),
     )
-    doc = _seed_document(
-        db,
+    doc_id = _seed_document(
+        mongo_db,
         upload_dir,
         doc_id="eeee1111-1111-1111-1111-111111111111",
         filename="injection_test.pdf",
@@ -479,10 +490,10 @@ def test_rag_gemini_retry_failure_and_prompt_injection_hardening(
         chat_client=retrying_client,
     )
 
-    with _build_test_client(db, rag_retry) as client:
+    with _build_test_client(mongo_db, rag_retry) as client:
         ok_resp = client.post(
             "/api/v1/chat/ask",
-            json={"question": "What does FAISS enable?", "document_ids": [doc.id]},
+            json={"question": "What does FAISS enable?", "document_ids": [doc_id]},
         )
     assert ok_resp.status_code == 200
     assert len(retrying_client.calls) == 2
@@ -500,10 +511,10 @@ def test_rag_gemini_retry_failure_and_prompt_injection_hardening(
         chat_client=rate_limited_client,
     )
 
-    with _build_test_client(db, rag_limited) as client:
+    with _build_test_client(mongo_db, rag_limited) as client:
         err_resp = client.post(
             "/api/v1/chat/ask",
-            json={"question": "What does FAISS enable?", "document_ids": [doc.id]},
+            json={"question": "What does FAISS enable?", "document_ids": [doc_id]},
         )
     assert err_resp.status_code == 429
     assert err_resp.json()["error"]["code"] == "chat_rate_limited"

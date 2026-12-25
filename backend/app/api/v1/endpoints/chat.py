@@ -1,13 +1,10 @@
-"""Authenticated RAG chat and persistent chat history endpoints."""
+"""Authenticated MongoDB RAG chat and persistent chat history endpoints."""
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, status
 from pymongo.asynchronous.database import AsyncDatabase
-from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from app.core.dependencies import get_current_owner_id
-from app.database.connection import get_db
-from app.database.mongo import get_mongo_database, resolve_optional_mongo_database
+from app.database.mongo import get_mongo_database
 from app.schemas.chat import (
     ChatAskAllRequest,
     ChatAskRequest,
@@ -22,7 +19,6 @@ from app.schemas.chat import (
     ChatSessionSummary,
     CitationItem,
 )
-from app.services.auth_service import ensure_mysql_mirror_for_user
 from app.services.chat_history_service import (
     create_chat_session,
     delete_chat_session,
@@ -31,7 +27,6 @@ from app.services.chat_history_service import (
     rename_chat_session,
     send_session_message,
 )
-from app.services.mysql_document_compat import ensure_mysql_documents_for_legacy_services
 from app.services.rag_service import RagAnswerResult, RagService
 
 router = APIRouter(prefix="/chat", tags=["RAG Chat"])
@@ -68,22 +63,13 @@ def _to_chat_response(result: RagAnswerResult) -> ChatAskResponse:
 )
 async def ask_selected_documents(
     payload: ChatAskRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     rag_service: RagService = Depends(get_rag_service),
 ) -> ChatAskResponse:
-    """Retrieve passages from selected documents and generate a grounded Gemini answer."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    """Retrieve passages from selected MongoDB documents and generate a grounded Gemini answer."""
+    result = await rag_service.answer_question(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=payload.document_ids,
-        owner_id=owner_id,
-    )
-    result = await run_in_threadpool(
-        rag_service.answer_question,
-        db=db,
         question=payload.question,
         owner_id=owner_id,
         document_ids=payload.document_ids,
@@ -100,23 +86,13 @@ async def ask_selected_documents(
 )
 async def ask_all_documents(
     payload: ChatAskAllRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     rag_service: RagService = Depends(get_rag_service),
 ) -> ChatAskResponse:
     """Retrieve passages across all owner-accessible indexed PDFs and answer with citations."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    await ensure_mysql_documents_for_legacy_services(
+    result = await rag_service.answer_question(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=None,
-        owner_id=owner_id,
-        sync_all_indexed=True,
-    )
-    result = await run_in_threadpool(
-        rag_service.answer_question,
-        db=db,
         question=payload.question,
         owner_id=owner_id,
         document_ids=None,
@@ -134,14 +110,18 @@ async def ask_all_documents(
 )
 async def create_session_endpoint(
     payload: ChatSessionCreateRequest | None = None,
-    db: Session = Depends(get_db),
     mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionSummary:
-    """Ensure MySQL user mirror exists (M2-M4 compatibility), then create a chat session."""
-    await ensure_mysql_mirror_for_user(mongo_db=mongo_db, mysql_db=db, user_id=owner_id)
+    """Create a MongoDB chat session owned by the authenticated user."""
     title = payload.title if payload is not None else None
-    return await run_in_threadpool(create_chat_session, db=db, owner_id=owner_id, title=title)
+    document_ids = payload.document_ids if payload is not None else None
+    return await create_chat_session(
+        mongo_db=mongo_db,
+        owner_id=owner_id,
+        title=title,
+        document_ids=document_ids,
+    )
 
 
 @router.get(
@@ -152,12 +132,12 @@ async def create_session_endpoint(
 async def list_sessions_endpoint(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionListResponse:
     """List authenticated user's chat sessions ordered by updated_at descending."""
-    items, total = list_chat_sessions(
-        db=db,
+    items, total = await list_chat_sessions(
+        mongo_db=mongo_db,
         owner_id=owner_id,
         limit=limit,
         offset=offset,
@@ -172,11 +152,19 @@ async def list_sessions_endpoint(
 )
 async def get_session_endpoint(
     session_id: str,
-    db: Session = Depends(get_db),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionDetailResponse:
-    """Return owned session metadata and ordered message history."""
-    return get_chat_session_detail(db=db, session_id=session_id, owner_id=owner_id)
+    """Return owned session metadata and paginated chronological message history."""
+    return await get_chat_session_detail(
+        mongo_db=mongo_db,
+        session_id=session_id,
+        owner_id=owner_id,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.patch(
@@ -187,12 +175,12 @@ async def get_session_endpoint(
 async def rename_session_endpoint(
     session_id: str,
     payload: ChatSessionRenameRequest,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionSummary:
-    """Update conversation title for an owned session."""
-    return rename_chat_session(
-        db=db,
+    """Update conversation title for an owned MongoDB session."""
+    return await rename_chat_session(
+        mongo_db=mongo_db,
         session_id=session_id,
         owner_id=owner_id,
         title=payload.title,
@@ -206,11 +194,15 @@ async def rename_session_endpoint(
 )
 async def delete_session_endpoint(
     session_id: str,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
 ) -> ChatSessionDeleteResponse:
-    """Delete an owned chat session and cascade-delete all messages."""
-    deleted_id = delete_chat_session(db=db, session_id=session_id, owner_id=owner_id)
+    """Delete an owned MongoDB chat session and cascade-delete its messages."""
+    deleted_id = await delete_chat_session(
+        mongo_db=mongo_db,
+        session_id=session_id,
+        owner_id=owner_id,
+    )
     return ChatSessionDeleteResponse(
         success=True,
         deleted_id=deleted_id,
@@ -226,24 +218,13 @@ async def delete_session_endpoint(
 async def send_session_message_endpoint(
     session_id: str,
     payload: ChatSessionMessageRequest,
-    request: Request,
-    db: Session = Depends(get_db),
+    mongo_db: AsyncDatabase = Depends(get_mongo_database),
     owner_id: str = Depends(get_current_owner_id),
     rag_service: RagService = Depends(get_rag_service),
 ) -> ChatSessionMessageResponse:
     """Save user question, run grounded RAG, save assistant reply & citations, and return result."""
-    mongo_db = await resolve_optional_mongo_database(request)
-    effective_ask_all = payload.ask_all or not payload.document_ids
-    await ensure_mysql_documents_for_legacy_services(
+    return await send_session_message(
         mongo_db=mongo_db,
-        mysql_db=db,
-        document_ids=None if effective_ask_all else payload.document_ids,
-        owner_id=owner_id,
-        sync_all_indexed=effective_ask_all,
-    )
-    return await run_in_threadpool(
-        send_session_message,
-        db=db,
         session_id=session_id,
         owner_id=owner_id,
         question=payload.question,

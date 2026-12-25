@@ -1,4 +1,4 @@
-"""Grounded Retrieval-Augmented Generation (RAG) question-answering service."""
+"""Grounded Retrieval-Augmented Generation (RAG) question-answering service (MongoDB + FAISS)."""
 
 from dataclasses import dataclass
 import json
@@ -8,8 +8,9 @@ from typing import Any, Protocol, Sequence
 from fastapi import status
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import PyMongoError
+from starlette.concurrency import run_in_threadpool
 from tenacity import (
     retry,
     retry_if_exception,
@@ -19,12 +20,9 @@ from tenacity import (
 
 from app.core.config import settings
 from app.core.exceptions import AppException, ConfigurationError
-from app.models.document import Document
+from app.database.indexes import DOCUMENTS_COLLECTION
 from app.services.embedding_service import EmbeddingService, _is_transient_api_error
-from app.services.mysql_document_compat import (
-    SearchResultItem,
-    semantic_search_documents_mysql as semantic_search_documents,
-)
+from app.services.indexing_service import SearchResultItem, semantic_search_documents
 
 RAG_SYSTEM_PROMPT = """You are DocuMind AI, a grounded document intelligence assistant.
 
@@ -253,7 +251,7 @@ def _map_citations(
 
 
 class RagService:
-    """Orchestrates validated document retrieval and grounded Gemini question answering."""
+    """Orchestrates MongoDB document validation, FAISS retrieval, and grounded Gemini answers."""
 
     def __init__(
         self,
@@ -288,21 +286,27 @@ class RagService:
         client = self._get_chat_client()
         return client.invoke(messages)
 
-    def _validate_selected_documents(
+    async def _validate_selected_documents(
         self,
-        db: Session,
+        mongo_db: AsyncDatabase,
         owner_id: str,
         document_ids: list[str],
     ) -> list[str]:
-        """Verify all requested document IDs exist, belong to owner_id, and are indexed."""
-        rows = db.execute(
-            select(Document).where(
-                Document.owner_id == owner_id,
-                Document.id.in_(document_ids),
+        """Verify requested document IDs exist in MongoDB, belong to owner_id, and are indexed."""
+        try:
+            cursor = mongo_db[DOCUMENTS_COLLECTION].find(
+                {"owner_id": owner_id, "_id": {"$in": list(document_ids)}},
+                {"original_filename": 1, "embedding_status": 1, "chunk_count": 1},
             )
-        ).scalars().all()
+            docs = await cursor.to_list(length=max(50, len(document_ids)))
+        except PyMongoError as exc:
+            raise AppException(
+                message="Database service is temporarily unavailable.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="database_unavailable",
+            ) from exc
 
-        found_by_id = {doc.id: doc for doc in rows}
+        found_by_id = {str(doc["_id"]): doc for doc in docs}
         missing_ids = [doc_id for doc_id in document_ids if doc_id not in found_by_id]
         if missing_ids:
             raise AppException(
@@ -312,9 +316,9 @@ class RagService:
             )
 
         unindexed = [
-            doc.original_filename
-            for doc in rows
-            if doc.embedding_status != "indexed" or doc.chunk_count <= 0
+            str(doc.get("original_filename") or doc["_id"])
+            for doc in docs
+            if doc.get("embedding_status") != "indexed" or int(doc.get("chunk_count", 0)) <= 0
         ]
         if unindexed:
             raise AppException(
@@ -328,16 +332,30 @@ class RagService:
 
         return list(document_ids)
 
-    def _get_all_indexed_document_ids(self, db: Session, owner_id: str) -> list[str]:
-        """Return IDs of all indexed documents accessible to owner_id."""
-        rows = db.execute(
-            select(Document.id).where(
-                Document.owner_id == owner_id,
-                Document.embedding_status == "indexed",
-                Document.chunk_count > 0,
+    async def _get_all_indexed_document_ids(
+        self,
+        mongo_db: AsyncDatabase,
+        owner_id: str,
+    ) -> list[str]:
+        """Return IDs of all owner-accessible indexed MongoDB documents."""
+        try:
+            cursor = mongo_db[DOCUMENTS_COLLECTION].find(
+                {
+                    "owner_id": owner_id,
+                    "embedding_status": "indexed",
+                    "chunk_count": {"$gt": 0},
+                },
+                {"_id": 1},
             )
-        ).all()
-        doc_ids = [str(row[0]) for row in rows]
+            docs = await cursor.to_list(length=500)
+        except PyMongoError as exc:
+            raise AppException(
+                message="Database service is temporarily unavailable.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="database_unavailable",
+            ) from exc
+
+        doc_ids = [str(doc["_id"]) for doc in docs]
         if not doc_ids:
             raise AppException(
                 message="No indexed documents are available. Upload and index at least one PDF first.",
@@ -346,16 +364,16 @@ class RagService:
             )
         return doc_ids
 
-    def answer_question(
+    async def answer_question(
         self,
-        db: Session,
+        mongo_db: AsyncDatabase,
         question: str,
-        owner_id: str = "default",
+        owner_id: str,
         document_ids: list[str] | None = None,
         ask_all: bool = False,
         top_k: int | None = None,
     ) -> RagAnswerResult:
-        """Retrieve relevant chunks and generate a grounded Gemini answer with citations."""
+        """Retrieve relevant MongoDB/FAISS chunks and generate a grounded Gemini answer."""
         cleaned_question = question.strip()
         if not cleaned_question:
             raise AppException(
@@ -376,7 +394,10 @@ class RagService:
         effective_top_k = top_k if top_k is not None else settings.RAG_TOP_K
 
         if ask_all:
-            target_doc_ids = self._get_all_indexed_document_ids(db=db, owner_id=owner_id)
+            target_doc_ids = await self._get_all_indexed_document_ids(
+                mongo_db=mongo_db,
+                owner_id=owner_id,
+            )
         else:
             if not document_ids:
                 raise AppException(
@@ -384,14 +405,14 @@ class RagService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     code="missing_document_ids",
                 )
-            target_doc_ids = self._validate_selected_documents(
-                db=db,
+            target_doc_ids = await self._validate_selected_documents(
+                mongo_db=mongo_db,
                 owner_id=owner_id,
                 document_ids=document_ids,
             )
 
-        _emb_model, retrieved = semantic_search_documents(
-            db=db,
+        _emb_model, retrieved = await semantic_search_documents(
+            mongo_db=mongo_db,
             query=cleaned_question,
             owner_id=owner_id,
             document_ids=target_doc_ids,
@@ -430,7 +451,7 @@ class RagService:
         ]
 
         try:
-            raw_response = self._invoke_chat_with_retry(messages)
+            raw_response = await run_in_threadpool(self._invoke_chat_with_retry, messages)
         except AppException:
             raise
         except Exception as exc:

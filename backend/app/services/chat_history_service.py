@@ -1,15 +1,19 @@
-"""Persistent chat session and message history service."""
+"""Asynchronous MongoDB persistent chat session and message history service."""
 
-from datetime import datetime, timezone
-import json
+from datetime import datetime, timedelta, timezone
+import logging
+import os
+import time
+from typing import Any
+from uuid import UUID
 
 from fastapi import status
-from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, selectinload
+from pymongo import ReturnDocument
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.core.exceptions import AppException
-from app.models.chat import ChatMessage, ChatSession
+from app.database.indexes import CHAT_MESSAGES_COLLECTION, CHAT_SESSIONS_COLLECTION
 from app.schemas.chat import (
     ChatMessageItem,
     ChatSessionDetailResponse,
@@ -19,7 +23,22 @@ from app.schemas.chat import (
 )
 from app.services.rag_service import RagService
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_SESSION_TITLE = "New Conversation"
+
+
+def _new_chronological_uuid() -> str:
+    """Generate a standard RFC 9562 UUIDv7 string that sorts chronologically by _id."""
+    ts_ms = int(time.time() * 1000) & ((1 << 48) - 1)
+    rand_bytes = bytearray(os.urandom(10))
+    buf = bytearray(16)
+    buf[0:6] = ts_ms.to_bytes(6, "big")
+    buf[6] = 0x70 | (rand_bytes[0] & 0x0F)
+    buf[7] = rand_bytes[1]
+    buf[8] = 0x80 | (rand_bytes[2] & 0x3F)
+    buf[9:16] = rand_bytes[3:10]
+    return str(UUID(bytes=bytes(buf)))
 
 
 def build_session_title_from_question(question: str, max_length: int = 60) -> str:
@@ -33,184 +52,272 @@ def build_session_title_from_question(question: str, max_length: int = 60) -> st
     return f"{truncated or cleaned[: max_length - 3]}..."
 
 
-def _parse_citations_json(raw_json: str | None) -> list[CitationItem]:
-    if not raw_json:
+def _parse_citations(raw_citations: Any) -> list[CitationItem]:
+    if not isinstance(raw_citations, list):
         return []
-    try:
-        loaded = json.loads(raw_json)
-        if not isinstance(loaded, list):
-            return []
-        return [CitationItem(**item) for item in loaded if isinstance(item, dict)]
-    except (ValueError, TypeError):
-        return []
+    items: list[CitationItem] = []
+    for entry in raw_citations:
+        if isinstance(entry, dict):
+            try:
+                items.append(CitationItem(**entry))
+            except (ValueError, TypeError):
+                continue
+    return items
 
 
-def _to_message_item(msg: ChatMessage) -> ChatMessageItem:
-    role_val = "assistant" if msg.role == "assistant" else "user"
+def _to_message_item(msg_doc: dict[str, Any]) -> ChatMessageItem:
+    role_val = "assistant" if msg_doc.get("role") == "assistant" else "user"
     return ChatMessageItem(
-        id=msg.id,
-        session_id=msg.session_id,
+        id=str(msg_doc["_id"]),
+        session_id=str(msg_doc["session_id"]),
         role=role_val,
-        content=msg.content,
-        citations=_parse_citations_json(msg.citations_json),
-        model_name=msg.model_name,
-        insufficient_context=msg.insufficient_context,
-        created_at=msg.created_at,
+        content=str(msg_doc.get("content") or ""),
+        citations=_parse_citations(msg_doc.get("citations")),
+        document_ids=[str(d) for d in (msg_doc.get("document_ids") or [])],
+        model_name=msg_doc.get("model_name"),
+        insufficient_context=bool(msg_doc.get("insufficient_context", False)),
+        created_at=msg_doc["created_at"],
     )
 
 
-def _to_session_summary(session: ChatSession) -> ChatSessionSummary:
-    msgs = session.messages or []
-    preview: str | None = None
-    if msgs:
-        last_text = " ".join(msgs[-1].content.split())
-        preview = last_text[:120] + ("..." if len(last_text) > 120 else "")
+def _to_session_summary(session_doc: dict[str, Any]) -> ChatSessionSummary:
     return ChatSessionSummary(
-        id=session.id,
-        title=session.title,
-        message_count=len(msgs),
-        last_message_preview=preview,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
+        id=str(session_doc["_id"]),
+        title=str(session_doc.get("title") or DEFAULT_SESSION_TITLE),
+        document_ids=[str(d) for d in (session_doc.get("document_ids") or [])],
+        message_count=int(session_doc.get("message_count", 0)),
+        last_message_preview=session_doc.get("last_message_preview"),
+        created_at=session_doc["created_at"],
+        updated_at=session_doc["updated_at"],
+        last_activity_at=session_doc.get("last_activity_at") or session_doc["updated_at"],
     )
 
 
-def _get_owned_session(
-    db: Session,
+async def _get_owned_session_doc(
+    mongo_db: AsyncDatabase,
     session_id: str,
     owner_id: str,
-    with_messages: bool = False,
-) -> ChatSession:
-    stmt = select(ChatSession).where(
-        ChatSession.id == session_id,
-        ChatSession.owner_id == owner_id,
-    )
-    if with_messages:
-        stmt = stmt.options(selectinload(ChatSession.messages))
-    session = db.execute(stmt).scalar_one_or_none()
-    if session is None:
+) -> dict[str, Any]:
+    try:
+        doc = await mongo_db[CHAT_SESSIONS_COLLECTION].find_one(
+            {"_id": session_id, "owner_id": owner_id}
+        )
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+    if doc is None:
         raise AppException(
             message=f"Chat session '{session_id}' was not found.",
             status_code=status.HTTP_404_NOT_FOUND,
             code="chat_session_not_found",
         )
-    return session
+    return doc
 
 
-def create_chat_session(
-    db: Session,
+async def create_chat_session(
+    mongo_db: AsyncDatabase,
     owner_id: str,
     title: str | None = None,
+    document_ids: list[str] | None = None,
 ) -> ChatSessionSummary:
-    """Create and persist a new chat session owned by owner_id."""
-    session = ChatSession(
-        owner_id=owner_id,
-        title=title or DEFAULT_SESSION_TITLE,
-    )
+    """Create and persist a new MongoDB chat session owned strictly by `owner_id`."""
+    now = datetime.now(timezone.utc)
+    session_doc: dict[str, Any] = {
+        "_id": _new_chronological_uuid(),
+        "owner_id": owner_id,
+        "title": title or DEFAULT_SESSION_TITLE,
+        "document_ids": list(document_ids or []),
+        "message_count": 0,
+        "last_message_preview": None,
+        "created_at": now,
+        "updated_at": now,
+        "last_activity_at": now,
+    }
     try:
-        db.add(session)
-        db.commit()
-        db.refresh(session)
-    except SQLAlchemyError as exc:
-        db.rollback()
+        await mongo_db[CHAT_SESSIONS_COLLECTION].insert_one(session_doc)
+    except DuplicateKeyError as exc:
         raise AppException(
-            message="Failed to create chat session.",
+            message="A chat session with this identifier already exists.",
+            status_code=status.HTTP_409_CONFLICT,
+            code="duplicate_chat_session",
+        ) from exc
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_error",
+            code="database_unavailable",
         ) from exc
 
-    return ChatSessionSummary(
-        id=session.id,
-        title=session.title,
-        message_count=0,
-        last_message_preview=None,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
-    )
+    return _to_session_summary(session_doc)
 
 
-def list_chat_sessions(
-    db: Session,
+async def list_chat_sessions(
+    mongo_db: AsyncDatabase,
     owner_id: str,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[ChatSessionSummary], int]:
-    """List paginated chat sessions owned by owner_id, ordered by updated_at descending."""
-    total = int(
-        db.execute(
-            select(func.count(ChatSession.id)).where(ChatSession.owner_id == owner_id)
-        ).scalar_one()
-    )
-    stmt = (
-        select(ChatSession)
-        .options(selectinload(ChatSession.messages))
-        .where(ChatSession.owner_id == owner_id)
-        .order_by(ChatSession.updated_at.desc(), ChatSession.created_at.desc())
-        .limit(limit)
-        .offset(offset)
-    )
-    sessions = list(db.execute(stmt).scalars().all())
-    return [_to_session_summary(s) for s in sessions], total
+    """List paginated chat sessions owned by `owner_id`, ordered by updated_at descending."""
+    flt = {"owner_id": owner_id}
+    try:
+        total = int(await mongo_db[CHAT_SESSIONS_COLLECTION].count_documents(flt))
+        cursor = (
+            mongo_db[CHAT_SESSIONS_COLLECTION]
+            .find(flt)
+            .sort([("updated_at", -1), ("created_at", -1)])
+            .skip(offset)
+            .limit(limit)
+        )
+        docs = await cursor.to_list(length=limit)
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+
+    return [_to_session_summary(d) for d in docs], total
 
 
-def get_chat_session_detail(
-    db: Session,
+async def get_chat_session_detail(
+    mongo_db: AsyncDatabase,
     session_id: str,
     owner_id: str,
+    limit: int = 100,
+    offset: int = 0,
 ) -> ChatSessionDetailResponse:
-    """Return owned chat session metadata and ordered messages."""
-    session = _get_owned_session(db, session_id, owner_id, with_messages=True)
+    """Return owned chat session metadata and bounded, paginated chronological messages."""
+    session_doc = await _get_owned_session_doc(mongo_db, session_id, owner_id)
+    msg_filter = {"owner_id": owner_id, "session_id": session_id}
+
+    try:
+        total_messages = int(
+            await mongo_db[CHAT_MESSAGES_COLLECTION].count_documents(msg_filter)
+        )
+        cursor = (
+            mongo_db[CHAT_MESSAGES_COLLECTION]
+            .find(msg_filter)
+            .sort([("created_at", 1), ("_id", 1)])
+            .skip(offset)
+            .limit(limit)
+        )
+        msg_docs = await cursor.to_list(length=limit)
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+
     return ChatSessionDetailResponse(
-        session=_to_session_summary(session),
-        messages=[_to_message_item(m) for m in session.messages],
+        session=_to_session_summary(session_doc),
+        messages=[_to_message_item(m) for m in msg_docs],
+        total_messages=total_messages,
+        limit=limit,
+        offset=offset,
     )
 
 
-def rename_chat_session(
-    db: Session,
+async def rename_chat_session(
+    mongo_db: AsyncDatabase,
     session_id: str,
     owner_id: str,
     title: str,
 ) -> ChatSessionSummary:
-    """Update the title of an owned chat session."""
-    session = _get_owned_session(db, session_id, owner_id, with_messages=True)
-    session.title = title
-    session.updated_at = datetime.now(timezone.utc)
+    """Atomically rename an owned MongoDB chat session."""
+    now = datetime.now(timezone.utc)
     try:
-        db.commit()
-        db.refresh(session)
-    except SQLAlchemyError as exc:
-        db.rollback()
+        updated = await mongo_db[CHAT_SESSIONS_COLLECTION].find_one_and_update(
+            {"_id": session_id, "owner_id": owner_id},
+            {
+                "$set": {
+                    "title": title,
+                    "updated_at": now,
+                    "last_activity_at": now,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as exc:
         raise AppException(
-            message="Failed to rename chat session.",
+            message="Database service is temporarily unavailable.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_error",
+            code="database_unavailable",
         ) from exc
-    return _to_session_summary(session)
+
+    if updated is None:
+        raise AppException(
+            message=f"Chat session '{session_id}' was not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="chat_session_not_found",
+        )
+    return _to_session_summary(updated)
 
 
-def delete_chat_session(
-    db: Session,
+async def delete_chat_session(
+    mongo_db: AsyncDatabase,
     session_id: str,
     owner_id: str,
 ) -> str:
-    """Delete an owned chat session and cascade-delete all its messages."""
-    session = _get_owned_session(db, session_id, owner_id, with_messages=False)
+    """Delete an owned chat session and explicitly cascade-delete its MongoDB messages."""
+    await _get_owned_session_doc(mongo_db, session_id, owner_id)
+
     try:
-        db.delete(session)
-        db.commit()
-    except SQLAlchemyError as exc:
-        db.rollback()
+        await mongo_db[CHAT_MESSAGES_COLLECTION].delete_many(
+            {"session_id": session_id, "owner_id": owner_id}
+        )
+        del_result = await mongo_db[CHAT_SESSIONS_COLLECTION].delete_one(
+            {"_id": session_id, "owner_id": owner_id}
+        )
+    except PyMongoError as exc:
+        logger.error(
+            "reconciliation_required operation=delete_chat_session session_id=%s error=%s",
+            session_id,
+            type(exc).__name__,
+        )
         raise AppException(
-            message="Failed to delete chat session.",
+            message="Database service is temporarily unavailable.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_error",
+            code="database_unavailable",
         ) from exc
+
+    if del_result.deleted_count == 0:
+        raise AppException(
+            message=f"Chat session '{session_id}' was not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="chat_session_not_found",
+        )
     return session_id
 
 
-def send_session_message(
-    db: Session,
+async def _compensate_delete_messages(
+    mongo_db: AsyncDatabase,
+    session_id: str,
+    owner_id: str,
+    message_ids: list[str],
+    operation: str,
+) -> None:
+    if not message_ids:
+        return
+    try:
+        await mongo_db[CHAT_MESSAGES_COLLECTION].delete_many(
+            {"_id": {"$in": message_ids}, "owner_id": owner_id}
+        )
+    except PyMongoError as comp_exc:
+        logger.error(
+            "reconciliation_required operation=%s session_id=%s message_count=%d cleanup_error=%s",
+            operation,
+            session_id,
+            len(message_ids),
+            type(comp_exc).__name__,
+        )
+
+
+async def send_session_message(
+    mongo_db: AsyncDatabase,
     session_id: str,
     owner_id: str,
     question: str,
@@ -219,18 +326,94 @@ def send_session_message(
     top_k: int | None,
     rag_service: RagService,
 ) -> ChatSessionMessageResponse:
-    """Run grounded RAG QA inside an owned session and persist user + assistant messages."""
-    session = _get_owned_session(db, session_id, owner_id, with_messages=True)
+    """Persist user question, run grounded MongoDB RAG, store reply, and update session atomically.
 
+    Multi-collection MongoDB writes are non-transactional across standalone/single-doc writes,
+    so failures during Gemini generation, assistant persistence, mid-flight session deletion, or
+    session activity updates execute compensating message cleanup and safe reconciliation logging.
+    """
+    session_doc = await _get_owned_session_doc(mongo_db, session_id, owner_id)
+    cleaned_question = question.strip()
     effective_ask_all = ask_all or not document_ids
-    rag_result = rag_service.answer_question(
-        db=db,
-        question=question,
-        owner_id=owner_id,
-        document_ids=None if effective_ask_all else document_ids,
-        ask_all=effective_ask_all,
-        top_k=top_k,
-    )
+    scope_doc_ids = [] if effective_ask_all else list(document_ids or [])
+
+    user_ts = datetime.now(timezone.utc)
+    user_msg_id = _new_chronological_uuid()
+    user_msg_doc: dict[str, Any] = {
+        "_id": user_msg_id,
+        "session_id": session_id,
+        "owner_id": owner_id,
+        "role": "user",
+        "content": cleaned_question,
+        "citations": [],
+        "document_ids": scope_doc_ids,
+        "model_name": None,
+        "insufficient_context": False,
+        "created_at": user_ts,
+    }
+
+    try:
+        await mongo_db[CHAT_MESSAGES_COLLECTION].insert_one(user_msg_doc)
+    except PyMongoError as exc:
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+
+    # Run RAG against authoritative MongoDB documents/chunks + FAISS + Gemini
+    try:
+        rag_result = await rag_service.answer_question(
+            mongo_db=mongo_db,
+            question=cleaned_question,
+            owner_id=owner_id,
+            document_ids=None if effective_ask_all else document_ids,
+            ask_all=effective_ask_all,
+            top_k=top_k,
+        )
+    except Exception:
+        await _compensate_delete_messages(
+            mongo_db,
+            session_id,
+            owner_id,
+            [user_msg_id],
+            operation="send_message_rag_failure",
+        )
+        raise
+
+    # Guard against session deleted while Gemini/RAG was executing
+    try:
+        session_check = await mongo_db[CHAT_SESSIONS_COLLECTION].find_one(
+            {"_id": session_id, "owner_id": owner_id},
+            {"_id": 1, "title": 1, "message_count": 1, "document_ids": 1},
+        )
+    except PyMongoError as exc:
+        await _compensate_delete_messages(
+            mongo_db,
+            session_id,
+            owner_id,
+            [user_msg_id],
+            operation="send_message_session_recheck",
+        )
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+
+    if session_check is None:
+        await _compensate_delete_messages(
+            mongo_db,
+            session_id,
+            owner_id,
+            [user_msg_id],
+            operation="send_message_session_deleted_midflight",
+        )
+        raise AppException(
+            message=f"Chat session '{session_id}' was not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="chat_session_not_found",
+        )
 
     citations_models = [
         CitationItem(
@@ -242,50 +425,112 @@ def send_session_message(
         )
         for c in rag_result.citations
     ]
-    citations_payload = json.dumps([c.model_dump() for c in citations_models])
+    cited_doc_ids = list(dict.fromkeys(c.document_id for c in citations_models))
 
-    user_msg = ChatMessage(
-        session_id=session.id,
-        owner_id=owner_id,
-        role="user",
-        content=question.strip(),
-        citations_json=None,
-        model_name=None,
-        insufficient_context=False,
+    # Ensure strictly monotonic BSON millisecond timestamp after user_ts
+    assistant_ts = max(
+        datetime.now(timezone.utc),
+        user_ts + timedelta(milliseconds=1),
     )
-    assistant_msg = ChatMessage(
-        session_id=session.id,
-        owner_id=owner_id,
-        role="assistant",
-        content=rag_result.answer,
-        citations_json=citations_payload,
-        model_name=rag_result.model,
-        insufficient_context=rag_result.insufficient_context,
-    )
-
-    if session.title == DEFAULT_SESSION_TITLE and len(session.messages) == 0:
-        session.title = build_session_title_from_question(question)
-    session.updated_at = datetime.now(timezone.utc)
+    assistant_msg_id = _new_chronological_uuid()
+    assistant_msg_doc: dict[str, Any] = {
+        "_id": assistant_msg_id,
+        "session_id": session_id,
+        "owner_id": owner_id,
+        "role": "assistant",
+        "content": rag_result.answer,
+        "citations": [c.model_dump() for c in citations_models],
+        "document_ids": cited_doc_ids or scope_doc_ids,
+        "model_name": rag_result.model,
+        "insufficient_context": rag_result.insufficient_context,
+        "created_at": assistant_ts,
+    }
 
     try:
-        db.add(user_msg)
-        db.add(assistant_msg)
-        db.commit()
-        db.refresh(session)
-        db.refresh(user_msg)
-        db.refresh(assistant_msg)
-    except SQLAlchemyError as exc:
-        db.rollback()
+        await mongo_db[CHAT_MESSAGES_COLLECTION].insert_one(assistant_msg_doc)
+    except PyMongoError as exc:
+        await _compensate_delete_messages(
+            mongo_db,
+            session_id,
+            owner_id,
+            [user_msg_id],
+            operation="send_message_assistant_insert_failure",
+        )
         raise AppException(
-            message="Failed to persist chat conversation messages.",
+            message="Database service is temporarily unavailable.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_error",
+            code="database_unavailable",
         ) from exc
 
+    # Atomically update session activity, count, preview, and initial title
+    preview_raw = " ".join(rag_result.answer.split())
+    preview = preview_raw[:120] + ("..." if len(preview_raw) > 120 else "")
+    merged_scope = list(
+        dict.fromkeys(
+            [str(d) for d in (session_check.get("document_ids") or [])]
+            + scope_doc_ids
+            + cited_doc_ids
+        )
+    )
+
+    update_fields: dict[str, Any] = {
+        "updated_at": assistant_ts,
+        "last_activity_at": assistant_ts,
+        "last_message_preview": preview,
+        "document_ids": merged_scope,
+    }
+    if (
+        str(session_check.get("title") or session_doc.get("title")) == DEFAULT_SESSION_TITLE
+        and int(session_check.get("message_count", 0)) == 0
+    ):
+        update_fields["title"] = build_session_title_from_question(cleaned_question)
+
+    try:
+        updated_session = await mongo_db[CHAT_SESSIONS_COLLECTION].find_one_and_update(
+            {"_id": session_id, "owner_id": owner_id},
+            {
+                "$set": update_fields,
+                "$inc": {"message_count": 2},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as exc:
+        logger.error(
+            "reconciliation_required operation=update_session_activity session_id=%s error=%s",
+            session_id,
+            type(exc).__name__,
+        )
+        await _compensate_delete_messages(
+            mongo_db,
+            session_id,
+            owner_id,
+            [user_msg_id, assistant_msg_id],
+            operation="send_message_session_update_failure",
+        )
+        raise AppException(
+            message="Database service is temporarily unavailable.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_unavailable",
+        ) from exc
+
+    if updated_session is None:
+        await _compensate_delete_messages(
+            mongo_db,
+            session_id,
+            owner_id,
+            [user_msg_id, assistant_msg_id],
+            operation="send_message_session_deleted_during_update",
+        )
+        raise AppException(
+            message=f"Chat session '{session_id}' was not found.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code="chat_session_not_found",
+        )
+
     return ChatSessionMessageResponse(
-        session=_to_session_summary(session),
-        user_message=_to_message_item(user_msg),
-        assistant_message=_to_message_item(assistant_msg),
+        session=_to_session_summary(updated_session),
+        user_message=_to_message_item(user_msg_doc),
+        assistant_message=_to_message_item(assistant_msg_doc),
         answer=rag_result.answer,
         citations=citations_models,
         retrieved_chunks_count=rag_result.retrieved_chunks_count,

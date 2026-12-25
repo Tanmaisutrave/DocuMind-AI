@@ -13,6 +13,8 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.database.indexes import (
+    CHAT_MESSAGES_COLLECTION,
+    CHAT_SESSIONS_COLLECTION,
     COUNTERS_COLLECTION,
     DOCUMENT_CHUNKS_COLLECTION,
     DOCUMENT_PAGES_COLLECTION,
@@ -243,10 +245,13 @@ class InMemoryAsyncCollection:
     async def update_one(self, flt: dict[str, Any], update: dict[str, Any]) -> _UpdateResult:
         self._maybe_fail()
         set_fields = update.get("$set", {})
+        inc_fields = update.get("$inc", {})
         for idx, doc in enumerate(self.docs):
             if _matches_filter(doc, flt):
                 candidate = deepcopy(doc)
                 candidate.update(deepcopy(set_fields))
+                for k, delta in inc_fields.items():
+                    candidate[k] = int(candidate.get(k, 0)) + int(delta)
                 self._check_uniques(candidate, ignore_id=doc.get("_id"))
                 self.docs[idx] = candidate
                 return _UpdateResult(1, 1)
@@ -304,6 +309,8 @@ class InMemoryAsyncMongoDatabase:
                 DOCUMENT_CHUNKS_COLLECTION,
                 unique_fields=("faiss_id", ("document_id", "chunk_index")),
             ),
+            CHAT_SESSIONS_COLLECTION: InMemoryAsyncCollection(CHAT_SESSIONS_COLLECTION),
+            CHAT_MESSAGES_COLLECTION: InMemoryAsyncCollection(CHAT_MESSAGES_COLLECTION),
             COUNTERS_COLLECTION: InMemoryAsyncCollection(COUNTERS_COLLECTION),
         }
 
