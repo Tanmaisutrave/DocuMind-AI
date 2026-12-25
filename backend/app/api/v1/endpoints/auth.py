@@ -2,12 +2,10 @@
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from pymongo.asynchronous.database import AsyncDatabase
-from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.dependencies import extract_token_and_payload, get_current_user
 from app.core.security import generate_csrf_token
-from app.database.connection import get_optional_mysql_db
 from app.database.mongo import get_mongo_database
 from app.schemas.auth import (
     AuthenticatedUser,
@@ -67,7 +65,6 @@ def _clear_auth_cookies(response: Response) -> None:
 async def register(
     payload: UserRegisterRequest,
     mongo_db: AsyncDatabase = Depends(get_mongo_database),
-    mysql_db: Session | None = Depends(get_optional_mysql_db),
 ) -> UserResponse:
     """Validate input, hash password with Argon2, and persist authoritative MongoDB user."""
     user = await register_user(
@@ -75,7 +72,6 @@ async def register(
         full_name=payload.full_name,
         email=payload.email,
         password=payload.password,
-        mysql_db=mysql_db,
     )
     return UserResponse.model_validate(user)
 
@@ -129,15 +125,13 @@ async def patch_current_user(
     payload: UserUpdateRequest,
     current_user: AuthenticatedUser = Depends(get_current_user),
     mongo_db: AsyncDatabase = Depends(get_mongo_database),
-    mysql_db: Session | None = Depends(get_optional_mysql_db),
 ) -> UserResponse:
-    """Update editable profile fields in MongoDB and sync transitional MySQL mirror."""
+    """Update editable profile fields in MongoDB."""
     updated = await update_user_profile(
         mongo_db=mongo_db,
         user_id=current_user.id,
         full_name=payload.full_name,
         email=payload.email,
-        mysql_db=mysql_db,
     )
     return UserResponse.model_validate(updated)
 

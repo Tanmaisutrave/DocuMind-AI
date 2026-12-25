@@ -1,4 +1,4 @@
-"""Tests for environment settings, security utilities, and lazy DB handling."""
+"""Tests for environment settings, security utilities, and MongoDB config handling."""
 
 import pytest
 
@@ -10,7 +10,7 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
-from app.database.connection import check_database_status, get_engine, reset_database_state
+from app.database.mongo import create_async_mongo_client
 
 
 def test_settings_defaults_and_validation() -> None:
@@ -44,12 +44,9 @@ def test_jwt_token_roundtrip() -> None:
     assert "exp" in payload
 
 
-def test_database_engine_raises_clear_error_when_unconfigured(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Accessing DB engine without DATABASE_URL raises ConfigurationError cleanly."""
-    reset_database_state()
-    monkeypatch.setattr("app.database.connection.settings.DATABASE_URL", "")
-    assert check_database_status(probe_connection=False) == "not_configured"
+def test_mongodb_client_raises_clear_error_when_unconfigured() -> None:
+    """Creating AsyncMongoClient without MONGODB_URI raises ConfigurationError cleanly."""
+    unconfigured = Settings(MONGODB_URI="")
+    assert unconfigured.is_mongodb_configured is False
     with pytest.raises(ConfigurationError):
-        get_engine()
+        create_async_mongo_client(unconfigured)

@@ -79,7 +79,6 @@ def isolated_env(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
     monkeypatch.setattr(settings, "MONGODB_URI", "")
-    monkeypatch.setattr(settings, "DATABASE_URL", "")
 
     fake_mongo = InMemoryAsyncMongoDatabase()
     yield fake_mongo, upload_dir, faiss_dir
@@ -359,7 +358,7 @@ def test_avoids_repeated_embeddings_and_isolates_users(
     assert all(h.document_id != doc_b1 for h in alpha_hits)
 
 
-def test_delete_document_cleans_mysql_and_faiss_vectors(
+def test_delete_document_cleans_mongodb_and_faiss_vectors(
     isolated_env: tuple[InMemoryAsyncMongoDatabase, Path, Path],
 ) -> None:
     """Deleting a document removes both MongoDB chunks and associated FAISS vectors."""

@@ -23,7 +23,14 @@ def test_health_endpoint_root(client: TestClient) -> None:
     assert data["service"] == "DocuMind AI"
     assert data["gemini"]["chat_model"]
     assert data["gemini"]["embedding_model"]
-    assert data["database_status"] in {"not_configured", "configured", "connected", "unavailable"}
+    assert data["mongodb"] is not None
+    assert data["mongodb"]["connection_status"] in {
+        "not_configured",
+        "configured",
+        "connected",
+        "unavailable",
+    }
+    assert data["database_status"] == data["mongodb"]["connection_status"]
 
 
 def test_health_endpoint_v1(client: TestClient) -> None:

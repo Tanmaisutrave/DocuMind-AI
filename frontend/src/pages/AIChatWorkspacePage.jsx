@@ -874,7 +874,7 @@ export default function AIChatWorkspacePage() {
             </div>
 
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-sage)] px-2.5 py-0.5 text-[11px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
-              Saved in MySQL
+              Saved securely
             </span>
           </div>
 

@@ -8,19 +8,14 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 import pytest
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.endpoints.chat import get_rag_service
 from app.api.v1.endpoints.documents import get_intelligence_chat_client
 from app.core.config import Settings, settings
 from app.core.exceptions import AppException
-from app.database.base import Base
-from app.database.connection import get_db
 from app.database.indexes import DOCUMENT_CHUNKS_COLLECTION
 from app.database.mongo import get_mongo_database
 from app.main import create_application
-from app.models.document import DocumentChunk
 from app.services.auth_service import reset_login_rate_limits
 from app.services.embedding_service import EmbeddingService
 from app.services.rag_service import RagService
@@ -50,8 +45,7 @@ class DeterministicE2EEmbedder:
 class DeterministicE2EChatClient:
     """Routes mock Gemini JSON payloads according to prompt intent."""
 
-    def __init__(self, db: Session, fake_mongo: InMemoryAsyncMongoDatabase | None = None) -> None:
-        self.db = db
+    def __init__(self, fake_mongo: InMemoryAsyncMongoDatabase) -> None:
         self.fake_mongo = fake_mongo
 
     def invoke(self, messages) -> AIMessage:
@@ -103,17 +97,11 @@ class DeterministicE2EChatClient:
             )
 
         if "comparison analyst" in sys_text.lower():
-            chunk_ids: list[int] = []
-            if self.fake_mongo is not None:
-                chunk_ids = [
-                    int(d["faiss_id"])
-                    for d in self.fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
-                    if "faiss_id" in d
-                ]
-            if not chunk_ids:
-                chunk_ids = [
-                    int(r) for r in self.db.execute(select(DocumentChunk.id)).scalars().all()
-                ]
+            chunk_ids = [
+                int(d["faiss_id"])
+                for d in self.fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
+                if "faiss_id" in d
+            ]
             return AIMessage(
                 content=json.dumps(
                     {
@@ -129,30 +117,24 @@ class DeterministicE2EChatClient:
                         "differences": [
                             {
                                 "point": "Focus area",
-                                "details": "First PDF measures accuracy; second measures MySQL latency.",
+                                "details": "First PDF measures accuracy; second measures vector latency.",
                                 "cited_chunk_ids": chunk_ids[:2],
                             }
                         ],
                         "important_findings": [],
                         "contradictions": [],
-                        "conclusions": ["Combining FAISS and MySQL balances speed and metadata safety."],
+                        "conclusions": ["Combining FAISS and MongoDB balances speed and metadata safety."],
                         "insufficient_context": False,
                     }
                 )
             )
 
         # Default: RAG QA prompt
-        chunk_ids: list[int] = []
-        if self.fake_mongo is not None:
-            chunk_ids = [
-                int(d["faiss_id"])
-                for d in self.fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
-                if "faiss_id" in d
-            ]
-        if not chunk_ids:
-            chunk_ids = [
-                int(r) for r in self.db.execute(select(DocumentChunk.id)).scalars().all()
-            ]
+        chunk_ids = [
+            int(d["faiss_id"])
+            for d in self.fake_mongo[DOCUMENT_CHUNKS_COLLECTION].docs
+            if "faiss_id" in d
+        ]
         if "Page" in human_text or "<source" in human_text:
             return AIMessage(
                 content=json.dumps(
@@ -174,39 +156,38 @@ class DeterministicE2EChatClient:
         )
 
 
-def test_production_settings_enforce_secret_key_debug_false_and_mysql() -> None:
-    """Production mode refuses DEBUG=True, missing/weak SECRET_KEY, and SQLite."""
+def test_production_settings_enforce_secret_key_debug_false_and_mongodb() -> None:
+    """Production mode refuses DEBUG=True, missing/weak SECRET_KEY, and unconfigured MongoDB."""
     with pytest.raises(ValueError, match="DEBUG must be false"):
         Settings(
             ENVIRONMENT="production",
             DEBUG=True,
             SECRET_KEY="a" * 48,
-            DATABASE_URL="mysql+pymysql://u:p@localhost:3306/documind_ai",
+            MONGODB_URI="mongodb://localhost:27017",
         )
 
     with pytest.raises(ValueError, match="SECRET_KEY"):
         Settings(
             ENVIRONMENT="production",
             DEBUG=False,
-            DATABASE_URL="mysql+pymysql://u:p@localhost:3306/documind_ai",
+            MONGODB_URI="mongodb://localhost:27017",
         )
 
-    with pytest.raises(ValueError, match="MySQL"):
+    with pytest.raises(ValueError, match="MONGODB_URI"):
         Settings(
             ENVIRONMENT="production",
             DEBUG=False,
             SECRET_KEY="x" * 48,
-            DATABASE_URL="sqlite:///./local.db",
+            MONGODB_URI="",
         )
 
     prod_cfg = Settings(
         ENVIRONMENT="production",
         DEBUG=False,
         SECRET_KEY="z" * 48,
-        DATABASE_URL="mysql+pymysql://u:p@localhost:3306/documind_ai",
         MONGODB_URI="mongodb://localhost:27017",
     )
-    assert prod_cfg.SQL_ECHO is False
+    assert prod_cfg.is_mongodb_configured is True
 
 
 def test_faiss_concurrent_updates_and_blank_owner_rejection(
@@ -241,9 +222,8 @@ def test_complete_20_step_authenticated_user_journey(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Exercises all 20 journey steps end-to-end with isolated DB, FAISS, and mocked Gemini."""
+    """Exercises all 20 journey steps end-to-end with MongoDB, FAISS, and mocked Gemini."""
     reset_login_rate_limits()
-    db_file = tmp_path / "journey.db"
     upload_dir = tmp_path / "uploads"
     faiss_dir = tmp_path / "faiss"
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -255,18 +235,6 @@ def test_complete_20_step_authenticated_user_journey(
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
     monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
 
-    engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
-
-    @event.listens_for(engine, "connect")
-    def _fk_on(dbapi_conn, _rec):
-        cur = dbapi_conn.cursor()
-        cur.execute("PRAGMA foreign_keys=ON")
-        cur.close()
-
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-
     fake_mongo = InMemoryAsyncMongoDatabase()
     monkeypatch.setattr(settings, "MONGODB_URI", "")
 
@@ -275,7 +243,7 @@ def test_complete_20_step_authenticated_user_journey(
         document_client=DeterministicE2EEmbedder(),
         query_client=DeterministicE2EEmbedder(),
     )
-    chat_double = DeterministicE2EChatClient(db, fake_mongo=fake_mongo)
+    chat_double = DeterministicE2EChatClient(fake_mongo)
     rag = RagService(
         chat_model_name="gemini-3.6-flash",
         similarity_threshold=0.1,
@@ -290,7 +258,6 @@ def test_complete_20_step_authenticated_user_journey(
     )
 
     app = create_application()
-    app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_mongo_database] = lambda: fake_mongo
     app.dependency_overrides[get_rag_service] = lambda: rag
     app.dependency_overrides[get_intelligence_chat_client] = lambda: chat_double
@@ -434,6 +401,4 @@ def test_complete_20_step_authenticated_user_journey(
             ).status_code == 404
     finally:
         app.dependency_overrides.clear()
-        db.close()
-        engine.dispose()
         reset_login_rate_limits()

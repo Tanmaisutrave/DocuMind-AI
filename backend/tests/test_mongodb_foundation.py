@@ -155,7 +155,6 @@ def test_mongodb_settings_validation_and_redaction() -> None:
             ENVIRONMENT="production",
             DEBUG=False,
             SECRET_KEY="x" * 48,
-            DATABASE_URL="mysql+pymysql://u:p@localhost:3306/documind_ai",
             MONGODB_URI="",
         )
 

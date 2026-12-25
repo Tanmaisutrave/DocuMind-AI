@@ -18,12 +18,10 @@ langchain-text-splitters>=0.3.0
 faiss-cpu>=1.9.0
 pypdf>=5.0.0
 
-# Database & Migrations (MySQL transition + MongoDB target)
+# MongoDB Database & Crypto Dependencies
 pymongo>=4.13,<5.0
-sqlalchemy>=2.0.36
-pymysql>=1.1.1
+dnspython>=2.6.0
 cryptography>=43.0.0
-alembic>=1.14.0
 
 # Security & Authentication Utilities
 pyjwt>=2.9.0

@@ -3,10 +3,8 @@
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pymongo.asynchronous.database import AsyncDatabase
-from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_owner_id
-from app.database.connection import get_optional_mysql_db
 from app.database.mongo import get_mongo_database
 from app.schemas.document import (
     DocumentDeleteResponse,
@@ -331,15 +329,13 @@ async def stream_document_file(
 async def remove_document(
     document_id: str,
     mongo_db: AsyncDatabase = Depends(get_mongo_database),
-    mysql_db: Session | None = Depends(get_optional_mysql_db),
     owner_id: str = Depends(get_current_owner_id),
 ) -> DocumentDeleteResponse:
-    """Delete MongoDB document metadata, pages, legacy chunks/FAISS vectors, and stored PDF."""
+    """Delete MongoDB document metadata, pages, chunks, intelligence artifacts, FAISS vectors, and PDF."""
     deleted_id, removed_vectors = await delete_document_by_id(
         mongo_db=mongo_db,
         document_id=document_id,
         owner_id=owner_id,
-        mysql_db=mysql_db,
     )
     return DocumentDeleteResponse(
         success=True,

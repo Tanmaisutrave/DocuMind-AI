@@ -11,7 +11,6 @@ from fastapi import status
 from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
-from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
@@ -19,11 +18,6 @@ from app.core.exceptions import AppException
 from app.core.security import create_access_token, hash_password, verify_password
 from app.database.indexes import REVOKED_TOKENS_COLLECTION, USERS_COLLECTION
 from app.schemas.auth import AuthenticatedUser
-from app.services.mysql_user_mirror import (
-    ensure_mysql_email_available,
-    ensure_mysql_user_mirror,
-    sync_mysql_profile_update,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +90,8 @@ async def register_user(
     full_name: str,
     email: str,
     password: str,
-    mysql_db: Session | None = None,
 ) -> AuthenticatedUser:
-    """Register a user in MongoDB and mirror to MySQL when transitional DB is active.
-
-    True cross-database 2PC atomicity is not available; if MySQL mirror creation
-    fails, compensating cleanup deletes the MongoDB user record and logs safe
-    reconciliation details if cleanup itself fails.
-    """
+    """Register a user authoritatively in MongoDB `users` with Argon2 hashing."""
     normalized_email = normalize_email(email)
     try:
         existing = await mongo_db[USERS_COLLECTION].find_one(
@@ -152,36 +140,6 @@ async def register_user(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="database_unavailable",
         ) from exc
-
-    if mysql_db is not None:
-        try:
-            await run_in_threadpool(ensure_mysql_user_mirror, mysql_db, user_doc)
-        except Exception as mirror_exc:
-            try:
-                await mongo_db[USERS_COLLECTION].delete_one({"_id": user_id})
-                logger.warning(
-                    "MySQL mirror failed during registration and MongoDB record was rolled back "
-                    "(user_id=%s, error=%s).",
-                    user_id,
-                    type(mirror_exc).__name__,
-                )
-            except Exception as comp_exc:
-                logger.error(
-                    "reconciliation_required operation=register_user user_id=%s "
-                    "mirror_error=%s cleanup_error=%s",
-                    user_id,
-                    type(mirror_exc).__name__,
-                    type(comp_exc).__name__,
-                )
-                raise AppException(
-                    message=(
-                        "Registration failed during compatibility synchronization and requires "
-                        "reconciliation."
-                    ),
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    code="registration_reconciliation_required",
-                ) from mirror_exc
-            raise
 
     return to_auth_user(user_doc)
 
@@ -291,9 +249,8 @@ async def update_user_profile(
     user_id: str,
     full_name: str | None = None,
     email: str | None = None,
-    mysql_db: Session | None = None,
 ) -> AuthenticatedUser:
-    """Update permitted profile fields in MongoDB and sync transitional MySQL mirror."""
+    """Update permitted profile fields in MongoDB."""
     current_doc = await get_user_doc_by_id(mongo_db, user_id)
     if current_doc is None:
         raise AppException(
@@ -330,8 +287,6 @@ async def update_user_profile(
                 status_code=status.HTTP_409_CONFLICT,
                 code="email_already_registered",
             )
-        if mysql_db is not None:
-            await run_in_threadpool(ensure_mysql_email_available, mysql_db, user_id, next_email)
 
     try:
         updated_doc = await mongo_db[USERS_COLLECTION].find_one_and_update(
@@ -365,59 +320,4 @@ async def update_user_profile(
             code="user_not_found",
         )
 
-    if mysql_db is not None:
-        try:
-            await run_in_threadpool(sync_mysql_profile_update, mysql_db, updated_doc, prev_email)
-        except Exception as mirror_exc:
-            try:
-                await mongo_db[USERS_COLLECTION].update_one(
-                    {"_id": user_id},
-                    {
-                        "$set": {
-                            "full_name": prev_full_name,
-                            "email": prev_email,
-                            "updated_at": prev_updated_at,
-                        }
-                    },
-                )
-                logger.warning(
-                    "MySQL profile mirror sync failed and MongoDB profile was rolled back "
-                    "(user_id=%s, error=%s).",
-                    user_id,
-                    type(mirror_exc).__name__,
-                )
-            except Exception as comp_exc:
-                logger.error(
-                    "reconciliation_required operation=update_user_profile user_id=%s "
-                    "mirror_error=%s cleanup_error=%s",
-                    user_id,
-                    type(mirror_exc).__name__,
-                    type(comp_exc).__name__,
-                )
-                raise AppException(
-                    message=(
-                        "Profile update failed during compatibility synchronization and requires "
-                        "reconciliation."
-                    ),
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    code="profile_reconciliation_required",
-                ) from mirror_exc
-            raise
-
     return to_auth_user(updated_doc)
-
-
-async def ensure_mysql_mirror_for_user(
-    mongo_db: AsyncDatabase,
-    mysql_db: Session,
-    user_id: str,
-) -> None:
-    """Ensure an existing authoritative MongoDB user has a MySQL mirror before FK-dependent ops."""
-    user_doc = await get_user_doc_by_id(mongo_db, user_id)
-    if user_doc is None:
-        raise AppException(
-            message="Authenticated user account no longer exists.",
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            code="user_not_found",
-        )
-    await run_in_threadpool(ensure_mysql_user_mirror, mysql_db, user_doc)

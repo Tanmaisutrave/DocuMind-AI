@@ -10,14 +10,10 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 import pytest
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.v1.endpoints.chat import get_rag_service
 from app.core.config import settings
 from app.core.security import create_access_token
-from app.database.base import Base
-from app.database.connection import get_db
 from app.database.indexes import (
     CHAT_MESSAGES_COLLECTION,
     CHAT_SESSIONS_COLLECTION,
@@ -29,7 +25,6 @@ from app.database.indexes import (
 )
 from app.database.mongo import get_mongo_database
 from app.main import create_application
-from app.models.user import User
 from app.services.auth_service import reset_login_rate_limits
 from app.services.embedding_service import EmbeddingService
 from app.services.indexing_service import index_document
@@ -78,10 +73,9 @@ class MockAuthChatClient:
 def auth_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> Generator[tuple[TestClient, Session, Path, Path], None, None]:
-    """Provide an isolated DB, persistent storage, and FastAPI TestClient without auth bypass."""
+) -> Generator[tuple[TestClient, Path, Path, InMemoryAsyncMongoDatabase], None, None]:
+    """Provide an isolated MongoDB test double, persistent storage, and FastAPI TestClient."""
     reset_login_rate_limits()
-    db_file = tmp_path / "test_auth_chat.db"
     upload_dir = tmp_path / "uploads"
     faiss_dir = tmp_path / "faiss"
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -91,21 +85,6 @@ def auth_env(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
     monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
-
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
-
-    @event.listens_for(engine, "connect")
-    def _enable_sqlite_fks(dbapi_conn, _conn_record):
-        cursor = dbapi_conn.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
 
     embedder = EmbeddingService(
         model_name="gemini-embedding-001",
@@ -131,16 +110,13 @@ def auth_env(
     )
 
     app = create_application()
-    app.dependency_overrides[get_db] = lambda: db
     app.dependency_overrides[get_mongo_database] = lambda: fake_mongo
     app.dependency_overrides[get_rag_service] = lambda: rag
 
     with TestClient(app) as client:
-        yield client, db, upload_dir, faiss_dir, fake_mongo
+        yield client, upload_dir, faiss_dir, fake_mongo
 
     app.dependency_overrides.clear()
-    db.close()
-    engine.dispose()
     reset_login_rate_limits()
 
 
@@ -222,10 +198,10 @@ def _seed_user_indexed_doc(
 
 
 def test_registration_duplicate_email_hashing_and_login(
-    auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
+    auth_env: tuple[TestClient, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Tests registration, Argon2 password hashing, duplicate rejection, and login errors."""
-    client, db, _, _, fake_mongo = auth_env
+    client, _, _, fake_mongo = auth_env
 
     reg = client.post(
         "/api/v1/auth/register",
@@ -242,18 +218,13 @@ def test_registration_duplicate_email_hashing_and_login(
     assert "hashed_password" not in user_data
     assert "password" not in user_data
 
-    import asyncio
-
     mongo_user = asyncio.run(
         fake_mongo[USERS_COLLECTION].find_one({"email": "alice.smith@example.com"})
     )
     assert mongo_user is not None
     assert mongo_user["hashed_password"] != "MySecurePassword123!"
     assert mongo_user["hashed_password"].startswith("$argon2")
-
-    db_user = db.execute(select(User).where(User.email == "alice.smith@example.com")).scalar_one()
-    assert db_user.id == mongo_user["_id"]
-    assert db_user.hashed_password == mongo_user["hashed_password"]
+    assert user_data["id"] == mongo_user["_id"]
 
     # Duplicate email (case-insensitive) -> 409
     dup = client.post(
@@ -289,10 +260,10 @@ def test_registration_duplicate_email_hashing_and_login(
 
 
 def test_jwt_validation_expiration_logout_revocation_and_csrf(
-    auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
+    auth_env: tuple[TestClient, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Rejects unauthenticated, invalid, expired, and logged-out tokens; enforces CSRF on cookies."""
-    client, _db, _, _, fake_mongo = auth_env
+    client, _, _, fake_mongo = auth_env
     user, token = _register_and_login(client, "Bob Tester", "bob@example.com")
 
     # Protected endpoints fail when unauthenticated (clear cookies from login response first)
@@ -353,10 +324,10 @@ def test_jwt_validation_expiration_logout_revocation_and_csrf(
 
 
 def test_cross_user_isolation_and_authenticated_rag_and_chat_history(
-    auth_env: tuple[TestClient, Session, Path, Path, InMemoryAsyncMongoDatabase],
+    auth_env: tuple[TestClient, Path, Path, InMemoryAsyncMongoDatabase],
 ) -> None:
     """Enforces user isolation across documents, FAISS, RAG, and persistent chat history."""
-    client, _db, upload_dir, faiss_dir, fake_mongo = auth_env
+    client, upload_dir, faiss_dir, fake_mongo = auth_env
     alice, alice_token = _register_and_login(client, "Alice Owner", "alice@domain.com")
     client.cookies.clear()
     bob, bob_token = _register_and_login(client, "Bob Other", "bob@domain.com")

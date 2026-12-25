@@ -30,7 +30,6 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.1.0"
     ENVIRONMENT: Literal["development", "staging", "production"] = "development"
     DEBUG: bool = True
-    SQL_ECHO: bool = False
     API_V1_PREFIX: str = "/api/v1"
 
     # Google Gemini configuration (verified supported model identifiers)
@@ -38,10 +37,7 @@ class Settings(BaseSettings):
     GEMINI_CHAT_MODEL: str = "gemini-3.6-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 
-    # MySQL database connection string (retained temporarily during M1->M7 migration)
-    DATABASE_URL: str = ""
-
-    # Target MongoDB configuration (PyMongo Async API)
+    # MongoDB configuration (PyMongo Async API)
     MONGODB_URI: str = ""
     MONGODB_DB_NAME: str = "documind_ai"
     MONGODB_CONNECT_TIMEOUT_MS: int = Field(default=5000, ge=100, le=60000)
@@ -151,10 +147,6 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "An explicit SECRET_KEY (>= 32 chars) must be set in production."
                 )
-            if not self.DATABASE_URL.strip() or self.DATABASE_URL.strip().lower().startswith("sqlite"):
-                raise ValueError(
-                    "A valid MySQL DATABASE_URL must be configured in production (SQLite is disallowed)."
-                )
             if not self.is_mongodb_configured:
                 raise ValueError(
                     "A valid MONGODB_URI must be configured when ENVIRONMENT is 'production'."
@@ -170,11 +162,6 @@ class Settings(BaseSettings):
                 if local_origin not in origins:
                     origins.append(local_origin)
         return origins
-
-    @property
-    def is_database_configured(self) -> bool:
-        """Check whether a non-empty DATABASE_URL has been supplied."""
-        return bool(self.DATABASE_URL and self.DATABASE_URL.strip())
 
     @property
     def is_mongodb_configured(self) -> bool:

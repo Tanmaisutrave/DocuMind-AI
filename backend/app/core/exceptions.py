@@ -6,7 +6,6 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pymongo.errors import DuplicateKeyError, PyMongoError
-from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
@@ -104,16 +103,6 @@ def register_exception_handlers(app: FastAPI) -> None:
         _request: Request,
         _exc: PyMongoError,
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content=_error_payload(
-                "database_unavailable",
-                "Database service is temporarily unavailable.",
-            ),
-        )
-
-    @app.exception_handler(SQLAlchemyError)
-    async def handle_sqlalchemy_exception(_request: Request, _exc: SQLAlchemyError) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content=_error_payload(

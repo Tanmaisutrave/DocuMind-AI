@@ -54,7 +54,6 @@ def m3_mongo_env(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
     monkeypatch.setattr(settings, "MONGODB_URI", "")
-    monkeypatch.setattr(settings, "DATABASE_URL", "")
 
     fake_mongo = InMemoryAsyncMongoDatabase()
     app = create_application()
@@ -366,7 +365,6 @@ def test_live_atlas_m3_documents_and_pages_if_configured(
 
     monkeypatch.setattr(settings, "MONGODB_URI", candidate_uri)
     monkeypatch.setattr(settings, "MONGODB_DB_NAME", temp_db_name)
-    monkeypatch.setattr(settings, "DATABASE_URL", "")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
     reset_login_rate_limits()

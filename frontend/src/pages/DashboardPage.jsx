@@ -113,7 +113,7 @@ export default function DashboardPage() {
           label="Saved Chats"
           value={String(sessions.length)}
           subtitle="Persistent RAG conversations"
-          trend="MySQL"
+          trend="MongoDB Atlas"
           delay={0.12}
         />
       </section>

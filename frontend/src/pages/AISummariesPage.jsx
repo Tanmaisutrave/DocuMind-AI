@@ -73,7 +73,7 @@ export default function AISummariesPage() {
     } catch (err) {
       setErrorMsg(
         err?.message ||
-          "Unable to load documents. Ensure the FastAPI backend and MySQL database are running."
+          "Unable to load documents. Ensure the FastAPI backend and database connection are available."
       );
     } finally {
       setLoadingDocs(false);

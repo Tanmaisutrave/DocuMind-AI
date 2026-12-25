@@ -10,7 +10,6 @@ from uuid import uuid4
 from fastapi import UploadFile, status
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
-from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
@@ -26,7 +25,6 @@ from app.schemas.document import DocumentPageRecord, DocumentRecord
 from app.services.chunk_service import delete_chunks_by_document, list_raw_chunks_by_document
 from app.services.embedding_service import EmbeddingService
 from app.services.indexing_service import index_document
-from app.services.mysql_document_compat import cleanup_mysql_document_artifacts
 from app.services.pdf_service import extract_pdf_content
 from app.services.storage_service import (
     remove_file_if_exists,
@@ -101,7 +99,6 @@ async def upload_and_process_document(
     owner_id: str,
     auto_index: bool = True,
     embedding_service: EmbeddingService | None = None,
-    mysql_db: Session | None = None,
     document_id_override: str | None = None,
 ) -> DocumentRecord:
     """Validate, store, extract PDF pages in threadpool, and persist to MongoDB."""
@@ -341,9 +338,8 @@ async def delete_document_by_id(
     mongo_db: AsyncDatabase,
     document_id: str,
     owner_id: str,
-    mysql_db: Session | None = None,
 ) -> tuple[str, int]:
-    """Delete MongoDB document metadata/pages, legacy MySQL artifacts, FAISS vectors, and PDF file."""
+    """Delete MongoDB document metadata/pages/chunks/intelligence artifacts, FAISS vectors, and PDF file."""
     try:
         doc = await mongo_db[DOCUMENTS_COLLECTION].find_one(
             {"_id": document_id, "owner_id": owner_id}
@@ -407,24 +403,7 @@ async def delete_document_by_id(
             code="database_unavailable",
         ) from exc
 
-    mysql_chunk_ids: list[int] = []
-    if mysql_db is not None:
-        try:
-            mysql_chunk_ids = await run_in_threadpool(
-                cleanup_mysql_document_artifacts,
-                mysql_db,
-                document_id,
-                owner_id,
-            )
-        except AppException as exc:
-            logger.error(
-                "reconciliation_required operation=delete_document_mysql_cleanup document_id=%s error=%s",
-                document_id,
-                exc.code,
-            )
-            raise
-
-    all_faiss_ids = list(dict.fromkeys(mongo_faiss_ids + mysql_chunk_ids))
+    all_faiss_ids = list(dict.fromkeys(mongo_faiss_ids))
     removed_vectors = 0
     if all_faiss_ids:
         try:

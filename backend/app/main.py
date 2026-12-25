@@ -14,18 +14,16 @@ from app.api.v1.endpoints.health import (
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
-from app.database.connection import reset_database_state
 from app.database.mongo import shutdown_mongo, startup_mongo
 from app.schemas.common import HealthResponse, ReadinessResponse, RootResponse
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage MongoDB startup/index init and shutdown cleanup alongside MySQL engine reset."""
+    """Manage MongoDB startup/index init and shutdown cleanup."""
     await startup_mongo(app)
     yield
     await shutdown_mongo(app)
-    reset_database_state()
 
 
 def create_application() -> FastAPI:

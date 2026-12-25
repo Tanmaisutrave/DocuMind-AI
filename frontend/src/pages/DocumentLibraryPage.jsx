@@ -41,7 +41,7 @@ export default function DocumentLibraryPage() {
     } catch (err) {
       setApiError(
         err?.message ||
-          "Unable to load documents. Verify the FastAPI server and MySQL database are running."
+          "Unable to load documents. Verify the FastAPI server and database connection are available."
       );
     } finally {
       setLoading(false);

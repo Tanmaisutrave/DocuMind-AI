@@ -1,4 +1,4 @@
-"""Health and readiness endpoints for monitoring service and database state."""
+"""Health and readiness endpoints for monitoring service and MongoDB Atlas state."""
 
 from datetime import datetime, timezone
 
@@ -6,7 +6,6 @@ from fastapi import APIRouter, Query, Request, status
 from fastapi.responses import JSONResponse
 
 from app.core.config import settings
-from app.database.connection import check_database_status
 from app.database.mongo import MongoLifecycleManager
 from app.schemas.common import (
     GeminiConfigStatus,
@@ -18,7 +17,10 @@ from app.schemas.common import (
 router = APIRouter(tags=["Health"])
 
 
-def _to_mongo_schema(manager: MongoLifecycleManager | None, snapshot=None) -> MongoHealthStatus:
+def _to_mongo_schema(
+    manager: MongoLifecycleManager | None,
+    snapshot=None,
+) -> MongoHealthStatus:
     if snapshot is not None:
         return MongoHealthStatus(
             configured=snapshot.configured,
@@ -41,48 +43,32 @@ def _to_mongo_schema(manager: MongoLifecycleManager | None, snapshot=None) -> Mo
     )
 
 
-def build_health_payload(probe_db: bool = False) -> HealthResponse:
-    """Construct synchronous health status payload without exposing secrets."""
-    return HealthResponse(
-        status="ok",
-        service=settings.APP_NAME,
-        version=settings.APP_VERSION,
-        environment=settings.ENVIRONMENT,
-        timestamp=datetime.now(timezone.utc),
-        database_status=check_database_status(probe_connection=probe_db),
-        gemini=GeminiConfigStatus(
-            configured=settings.is_gemini_configured,
-            chat_model=settings.GEMINI_CHAT_MODEL,
-            embedding_model=settings.GEMINI_EMBEDDING_MODEL,
-        ),
-        mongodb=_to_mongo_schema(None),
-    )
-
-
 async def build_health_payload_async(
     request: Request,
     probe_db: bool = False,
 ) -> HealthResponse:
-    """Construct health payload including optional bounded MySQL & MongoDB probes."""
+    """Construct liveness health payload (only pings MongoDB when probe_db=true)."""
     manager: MongoLifecycleManager | None = getattr(request.app.state, "mongo", None)
     mongo_snap = (
         await manager.probe_status(probe_connection=probe_db, retry_indexes=False)
         if manager is not None
         else None
     )
+    mongo_status = _to_mongo_schema(manager, mongo_snap)
     return HealthResponse(
         status="ok",
         service=settings.APP_NAME,
         version=settings.APP_VERSION,
         environment=settings.ENVIRONMENT,
         timestamp=datetime.now(timezone.utc),
-        database_status=check_database_status(probe_connection=probe_db),
+        # Backward-compatible summary derived strictly from MongoDB status
+        database_status=mongo_status.connection_status,
         gemini=GeminiConfigStatus(
             configured=settings.is_gemini_configured,
             chat_model=settings.GEMINI_CHAT_MODEL,
             embedding_model=settings.GEMINI_EMBEDDING_MODEL,
         ),
-        mongodb=_to_mongo_schema(manager, mongo_snap),
+        mongodb=mongo_status,
     )
 
 
@@ -118,13 +104,13 @@ async def build_readiness_response(request: Request) -> JSONResponse:
     "/health",
     response_model=HealthResponse,
     summary="Service liveness and configuration health check",
-    description="Returns service health, configured Gemini models, and database status.",
+    description="Returns service health, configured Gemini models, and MongoDB status.",
 )
 async def health_check(
     request: Request,
     probe_db: bool = Query(
         default=False,
-        description="When true, executes lightweight probes against configured databases.",
+        description="When true, executes a bounded ping against MongoDB.",
     ),
 ) -> HealthResponse:
     """Return current API v1 health information."""

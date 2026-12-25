@@ -84,7 +84,7 @@ export default function UploadZone({
       } catch (err) {
         setError(
           err?.message ||
-            `Failed to upload "${file.name}". Ensure the backend and MySQL database are running.`
+            `Failed to upload "${file.name}". Ensure the backend and database connection are available.`
         );
       }
     }

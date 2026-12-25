@@ -421,7 +421,6 @@ def test_live_atlas_m4_chunks_counters_and_faiss_if_configured(
 
     monkeypatch.setattr(settings, "MONGODB_URI", candidate_uri)
     monkeypatch.setattr(settings, "MONGODB_DB_NAME", temp_db_name)
-    monkeypatch.setattr(settings, "DATABASE_URL", "")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))

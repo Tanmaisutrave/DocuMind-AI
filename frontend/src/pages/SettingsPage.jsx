@@ -78,7 +78,8 @@ export default function SettingsPage() {
         geminiConfigured: Boolean(data?.gemini?.configured),
         chatModel: data?.gemini?.chat_model || "—",
         embeddingModel: data?.gemini?.embedding_model || "—",
-        databaseStatus: data?.database_status || "unknown",
+        databaseStatus:
+          data?.mongodb?.connection_status || data?.database_status || "unknown",
       });
     } catch {
       setBackendStatus({
@@ -275,7 +276,7 @@ export default function SettingsPage() {
           </div>
         </div>
 
-        {/* Live Gemini & MySQL Integration Status */}
+        {/* Live Gemini & MongoDB Atlas Integration Status */}
         <div className="lg:col-span-5">
           <section className="surface-card rounded-2xl p-6">
             <div className="flex items-center justify-between gap-2">
@@ -344,7 +345,7 @@ export default function SettingsPage() {
               </div>
 
               <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 px-4 py-3">
-                <span className="font-semibold">MySQL Database</span>
+                <span className="font-semibold">MongoDB Atlas</span>
                 <span className="font-mono text-[11px] text-[var(--text-secondary)]">
                   {backendStatus.databaseStatus}
                 </span>

@@ -110,7 +110,6 @@ def doc_client(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
     monkeypatch.setattr(settings, "MONGODB_URI", "")
-    monkeypatch.setattr(settings, "DATABASE_URL", "")
 
     fake_mongo = InMemoryAsyncMongoDatabase()
     app = create_application()
