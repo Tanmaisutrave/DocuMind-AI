@@ -27,7 +27,7 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 def _set_auth_cookies(response: Response, access_token: str) -> None:
-    is_prod = settings.ENVIRONMENT == "production"
+    is_secure = settings.ENVIRONMENT in ("staging", "production")
     max_age = settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
     csrf_token = generate_csrf_token()
 
@@ -36,7 +36,7 @@ def _set_auth_cookies(response: Response, access_token: str) -> None:
         value=access_token,
         max_age=max_age,
         httponly=True,
-        secure=is_prod,
+        secure=is_secure,
         samesite="lax",
         path="/",
     )
@@ -45,15 +45,26 @@ def _set_auth_cookies(response: Response, access_token: str) -> None:
         value=csrf_token,
         max_age=max_age,
         httponly=False,
-        secure=is_prod,
+        secure=is_secure,
         samesite="lax",
         path="/",
     )
 
 
 def _clear_auth_cookies(response: Response) -> None:
-    response.delete_cookie(key=settings.AUTH_COOKIE_NAME, path="/")
-    response.delete_cookie(key=settings.CSRF_COOKIE_NAME, path="/")
+    is_secure = settings.ENVIRONMENT in ("staging", "production")
+    response.delete_cookie(
+        key=settings.AUTH_COOKIE_NAME,
+        path="/",
+        secure=is_secure,
+        samesite="lax",
+    )
+    response.delete_cookie(
+        key=settings.CSRF_COOKIE_NAME,
+        path="/",
+        secure=is_secure,
+        samesite="lax",
+    )
 
 
 @router.post(

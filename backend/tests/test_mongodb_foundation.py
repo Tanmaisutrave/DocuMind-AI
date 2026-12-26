@@ -154,7 +154,9 @@ def test_mongodb_settings_validation_and_redaction() -> None:
         Settings(
             ENVIRONMENT="production",
             DEBUG=False,
-            SECRET_KEY="x" * 48,
+            SECRET_KEY="test-prod-key-alpha-beta-gamma-0123456789",
+            GEMINI_API_KEY="fixture-nonreal-gemini-token-012345",
+            FRONTEND_URL="https://app.example.com",
             MONGODB_URI="",
         )
 

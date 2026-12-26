@@ -162,32 +162,41 @@ def test_production_settings_enforce_secret_key_debug_false_and_mongodb() -> Non
         Settings(
             ENVIRONMENT="production",
             DEBUG=True,
-            SECRET_KEY="a" * 48,
-            MONGODB_URI="mongodb://localhost:27017",
+            SECRET_KEY="test-prod-key-alpha-beta-gamma-0123456789",
+            MONGODB_URI="mongodb+srv://cluster0.example.mongodb.net/",
+            GEMINI_API_KEY="fixture-nonreal-gemini-token-012345",
+            FRONTEND_URL="https://app.example.com",
         )
 
     with pytest.raises(ValueError, match="SECRET_KEY"):
         Settings(
             ENVIRONMENT="production",
             DEBUG=False,
-            MONGODB_URI="mongodb://localhost:27017",
+            MONGODB_URI="mongodb+srv://cluster0.example.mongodb.net/",
+            GEMINI_API_KEY="fixture-nonreal-gemini-token-012345",
+            FRONTEND_URL="https://app.example.com",
         )
 
     with pytest.raises(ValueError, match="MONGODB_URI"):
         Settings(
             ENVIRONMENT="production",
             DEBUG=False,
-            SECRET_KEY="x" * 48,
+            SECRET_KEY="test-prod-key-alpha-beta-gamma-0123456789",
+            GEMINI_API_KEY="fixture-nonreal-gemini-token-012345",
+            FRONTEND_URL="https://app.example.com",
             MONGODB_URI="",
         )
 
     prod_cfg = Settings(
         ENVIRONMENT="production",
         DEBUG=False,
-        SECRET_KEY="z" * 48,
-        MONGODB_URI="mongodb://localhost:27017",
+        SECRET_KEY="test-prod-key-alpha-beta-gamma-0123456789",
+        MONGODB_URI="mongodb+srv://cluster0.example.mongodb.net/",
+        GEMINI_API_KEY="fixture-nonreal-gemini-token-012345",
+        FRONTEND_URL="https://app.example.com",
     )
     assert prod_cfg.is_mongodb_configured is True
+    assert prod_cfg.is_gemini_configured is True
 
 
 def test_faiss_concurrent_updates_and_blank_owner_rejection(

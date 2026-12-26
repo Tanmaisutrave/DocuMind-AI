@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+import ipaddress
 from pathlib import Path
 import re
 import secrets
@@ -12,6 +13,66 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 _INVALID_MONGO_DB_CHARS_RE = re.compile(r'[/\\. "$*<>:|?\x00-\x1f\x7f]')
+_COMMON_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "replace_with",
+    "your_",
+    "changeme",
+)
+
+
+def _is_placeholder_value(value: str) -> bool:
+    """Detect empty, whitespace-only, bracketed, or template placeholder secret strings."""
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    if "<" in cleaned and ">" in cleaned:
+        return True
+    lowered = cleaned.lower()
+    return any(marker in lowered for marker in _COMMON_PLACEHOLDER_MARKERS)
+
+
+def _is_valid_strict_secret_key(secret: str, explicitly_supplied: bool) -> bool:
+    """Verify explicit, high-entropy, non-placeholder SECRET_KEY for staging/production."""
+    if not explicitly_supplied:
+        return False
+    cleaned = secret.strip()
+    if len(cleaned) < 32:
+        return False
+    if _is_placeholder_value(cleaned):
+        return False
+    if len(set(cleaned)) <= 1:
+        return False
+    return True
+
+
+def _validate_strict_frontend_url(frontend_url: str) -> None:
+    """Enforce explicit HTTPS non-wildcard non-loopback FRONTEND_URL for deployed envs."""
+    cleaned = frontend_url.strip()
+    if not cleaned or "*" in cleaned:
+        raise ValueError(
+            "FRONTEND_URL must be an explicit non-wildcard origin in staging and production."
+        )
+
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(
+            "FRONTEND_URL must use a valid 'https://' origin in staging and production."
+        )
+
+    host = parsed.hostname.lower()
+    if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith(".localhost"):
+        raise ValueError(
+            "FRONTEND_URL must not use localhost or loopback origins in staging and production."
+        )
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_loopback or ip.is_unspecified):
+        raise ValueError(
+            "FRONTEND_URL must not use loopback or unspecified IP origins in staging and production."
+        )
 
 
 class Settings(BaseSettings):
@@ -134,29 +195,40 @@ class Settings(BaseSettings):
         return cleaned
 
     @model_validator(mode="after")
-    def validate_production_settings(self) -> "Settings":
-        """Enforce strict security and database requirements in production."""
-        if self.ENVIRONMENT == "production":
+    def validate_deployed_settings(self) -> "Settings":
+        """Enforce strict security, MongoDB, Gemini, and CORS rules in staging/production."""
+        if self.ENVIRONMENT in ("staging", "production"):
             if self.DEBUG:
-                raise ValueError("DEBUG must be false when ENVIRONMENT is 'production'.")
-            if (
-                "SECRET_KEY" not in self.model_fields_set
-                or len(self.SECRET_KEY.strip()) < 32
-                or "replace_with" in self.SECRET_KEY.lower()
+                raise ValueError(
+                    "DEBUG must be false when ENVIRONMENT is 'staging' or 'production'."
+                )
+            if not _is_valid_strict_secret_key(
+                self.SECRET_KEY,
+                "SECRET_KEY" in self.model_fields_set,
             ):
                 raise ValueError(
-                    "An explicit SECRET_KEY (>= 32 chars) must be set in production."
+                    "An explicit, non-placeholder SECRET_KEY (>= 32 chars, non-repeated) "
+                    "must be set in staging and production."
                 )
             if not self.is_mongodb_configured:
                 raise ValueError(
-                    "A valid MONGODB_URI must be configured when ENVIRONMENT is 'production'."
+                    "A valid, non-placeholder MONGODB_URI must be configured in staging and production."
                 )
+            if not self.is_gemini_configured:
+                raise ValueError(
+                    "A valid, non-placeholder GEMINI_API_KEY must be configured in staging and production."
+                )
+            _validate_strict_frontend_url(self.FRONTEND_URL)
         return self
 
     @property
     def cors_origins(self) -> list[str]:
-        """Return deduplicated allowed CORS origins."""
-        origins = [self.FRONTEND_URL] if self.FRONTEND_URL else []
+        """Return deduplicated allowed explicit CORS origins (never wildcards)."""
+        origins = (
+            [self.FRONTEND_URL]
+            if self.FRONTEND_URL and "*" not in self.FRONTEND_URL
+            else []
+        )
         if self.ENVIRONMENT == "development":
             for local_origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
                 if local_origin not in origins:
@@ -169,15 +241,15 @@ class Settings(BaseSettings):
         uri = self.MONGODB_URI.strip()
         if not uri:
             return False
-        lowered = uri.lower()
-        placeholder_markers = ("<username>", "<password>", "your_mongodb", "replace_with")
-        return not any(marker in lowered for marker in placeholder_markers)
+        return not _is_placeholder_value(uri)
 
     @property
     def is_gemini_configured(self) -> bool:
-        """Check whether a non-placeholder GEMINI_API_KEY has been supplied."""
+        """Check whether a valid non-placeholder GEMINI_API_KEY has been supplied."""
         key = self.GEMINI_API_KEY.strip()
-        return bool(key and key != "your_gemini_api_key_here")
+        if not key:
+            return False
+        return not _is_placeholder_value(key)
 
 
 @lru_cache

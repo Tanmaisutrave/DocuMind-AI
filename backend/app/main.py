@@ -12,7 +12,7 @@ from app.api.v1.endpoints.health import (
     build_readiness_response,
 )
 from app.api.v1.router import api_router
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.core.exceptions import register_exception_handlers
 from app.database.mongo import shutdown_mongo, startup_mongo
 from app.schemas.common import HealthResponse, ReadinessResponse, RootResponse
@@ -21,29 +21,34 @@ from app.schemas.common import HealthResponse, ReadinessResponse, RootResponse
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage MongoDB startup/index init and shutdown cleanup."""
-    await startup_mongo(app)
+    cfg_override: Settings | None = getattr(app.state, "settings_override", None)
+    await startup_mongo(app, cfg=cfg_override)
     yield
     await shutdown_mongo(app)
 
 
-def create_application() -> FastAPI:
+def create_application(cfg: Settings | None = None) -> FastAPI:
     """Build and configure the FastAPI application instance."""
+    active_cfg = cfg or settings
+    disable_api_docs = active_cfg.ENVIRONMENT == "production" and not active_cfg.DEBUG
+
     app = FastAPI(
-        title=settings.APP_NAME,
-        version=settings.APP_VERSION,
+        title=active_cfg.APP_NAME,
+        version=active_cfg.APP_VERSION,
         description=(
             "DocuMind AI backend API for AI-powered PDF document intelligence, "
             "semantic search, and grounded RAG Q&A."
         ),
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url=None if disable_api_docs else "/docs",
+        redoc_url=None if disable_api_docs else "/redoc",
+        openapi_url=None if disable_api_docs else "/openapi.json",
         lifespan=lifespan,
     )
+    app.state.settings_override = cfg
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origins,
+        allow_origins=active_cfg.cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
