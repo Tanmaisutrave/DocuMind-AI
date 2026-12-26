@@ -96,7 +96,41 @@ def _classify_chat_error(exc: BaseException) -> AppException:
     )
 
 
-def create_gemini_chat_client(model_name: str | None = None) -> ChatGoogleGenerativeAI:
+_FIXED_SAMPLING_MODELS = frozenset(
+    {
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    }
+)
+
+
+def is_fixed_sampling_model(model_name: str) -> bool:
+    """Return True for Gemini models that enforce fixed sampling and reject custom temperature."""
+    try:
+        from langchain_google_genai import chat_models as _cm
+
+        sdk_checker = getattr(_cm, "_uses_fixed_sampling_and_disallows_prefill", None)
+        if callable(sdk_checker) and sdk_checker(model_name):
+            return True
+    except Exception:
+        pass
+
+    normalized = model_name.strip().lower().rsplit("/", 1)[-1]
+    normalized = re.sub(r"^[a-z]{2,}\.(?=(?:gemini|gemma)-)", "", normalized)
+    normalized = re.sub(r"-\d{3}$", "", normalized)
+    return normalized in _FIXED_SAMPLING_MODELS
+
+
+def create_gemini_chat_client(
+    model_name: str | None = None,
+    max_output_tokens: int | None = None,
+    temperature: float | None = None,
+) -> ChatGoogleGenerativeAI:
     """Instantiate a configured LangChain ChatGoogleGenerativeAI client."""
     if not settings.is_gemini_configured:
         raise ConfigurationError(
@@ -104,14 +138,24 @@ def create_gemini_chat_client(model_name: str | None = None) -> ChatGoogleGenera
         )
 
     selected_model = (model_name or settings.GEMINI_CHAT_MODEL).strip()
-    return ChatGoogleGenerativeAI(
-        model=selected_model,
-        api_key=settings.GEMINI_API_KEY,
-        temperature=0.1,
-        max_tokens=1024,
-        request_timeout=45.0,
-        response_mime_type="application/json",
+    resolved_max_tokens = (
+        max_output_tokens
+        if max_output_tokens is not None
+        else settings.GEMINI_MAX_OUTPUT_TOKENS
     )
+
+    client_kwargs: dict[str, Any] = {
+        "model": selected_model,
+        "api_key": settings.GEMINI_API_KEY,
+        "max_tokens": resolved_max_tokens,
+        "max_retries": 0,
+        "request_timeout": 45.0,
+        "response_mime_type": "application/json",
+    }
+    if not is_fixed_sampling_model(selected_model):
+        client_kwargs["temperature"] = 0.1 if temperature is None else temperature
+
+    return ChatGoogleGenerativeAI(**client_kwargs)
 
 
 def _format_excerpt(text: str, max_length: int = 320) -> str:
@@ -273,7 +317,10 @@ class RagService:
 
     def _get_chat_client(self) -> ChatModelClient:
         if self._chat_client is None:
-            self._chat_client = create_gemini_chat_client(self.chat_model_name)
+            self._chat_client = create_gemini_chat_client(
+                model_name=self.chat_model_name,
+                max_output_tokens=min(settings.GEMINI_MAX_OUTPUT_TOKENS, 2048),
+            )
         return self._chat_client
 
     @retry(

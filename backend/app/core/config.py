@@ -97,6 +97,7 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_CHAT_MODEL: str = "gemini-3.6-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+    GEMINI_MAX_OUTPUT_TOKENS: int = Field(default=4096, ge=256, le=65536)
 
     # MongoDB configuration (PyMongo Async API)
     MONGODB_URI: str = ""

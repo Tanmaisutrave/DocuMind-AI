@@ -137,12 +137,24 @@ def build_page_tagged_batches(
 def get_or_create_chat_client(
     chat_client: ChatModelClient | None = None,
     model_name: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> tuple[ChatModelClient, str]:
     """Resolve chat client and active model identifier."""
     active_model = (model_name or settings.GEMINI_CHAT_MODEL).strip()
     if chat_client is not None:
         return chat_client, active_model
-    return create_gemini_chat_client(active_model), active_model
+    resolved_tokens = (
+        max_output_tokens
+        if max_output_tokens is not None
+        else settings.GEMINI_MAX_OUTPUT_TOKENS
+    )
+    return (
+        create_gemini_chat_client(
+            model_name=active_model,
+            max_output_tokens=resolved_tokens,
+        ),
+        active_model,
+    )
 
 
 @retry(

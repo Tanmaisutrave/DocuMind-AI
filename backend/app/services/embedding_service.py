@@ -16,6 +16,9 @@ from app.core.exceptions import AppException, ConfigurationError
 from app.services.chunking_service import compute_content_hash
 
 
+DEFAULT_EMBEDDING_TIMEOUT_SECONDS = 45.0
+
+
 class EmbeddingClient(Protocol):
     """Protocol implemented by LangChain Gemini embeddings and test doubles."""
 
@@ -29,6 +32,19 @@ class EmbeddingClient(Protocol):
 def _is_transient_api_error(exc: BaseException) -> bool:
     """Detect rate-limit (429 / quota) or transient network/server errors worth retrying."""
     text = str(exc).lower()
+    permanent_markers = (
+        "400",
+        "401",
+        "403",
+        "404",
+        "permission_denied",
+        "api key not valid",
+        "invalid_argument",
+        "unauthenticated",
+    )
+    if any(marker in text for marker in permanent_markers):
+        return False
+
     transient_markers = (
         "429",
         "rate limit",
@@ -72,6 +88,7 @@ def _classify_embedding_error(exc: BaseException) -> AppException:
 def create_gemini_embeddings_client(
     model_name: str | None = None,
     task_type: str = "RETRIEVAL_DOCUMENT",
+    timeout_seconds: float = DEFAULT_EMBEDDING_TIMEOUT_SECONDS,
 ) -> GoogleGenerativeAIEmbeddings:
     """Instantiate a configured LangChain GoogleGenerativeAIEmbeddings client."""
     if not settings.is_gemini_configured:
@@ -84,6 +101,7 @@ def create_gemini_embeddings_client(
         model=selected_model,
         api_key=settings.GEMINI_API_KEY,
         task_type=task_type,
+        client_args={"timeout": timeout_seconds},
     )
 
 
@@ -112,13 +130,9 @@ class EmbeddingService:
 
     def _get_query_client(self) -> EmbeddingClient:
         if self._query_client is None:
-            self._query_client = (
-                self._document_client
-                if self._document_client is not None
-                else create_gemini_embeddings_client(
-                    model_name=self.model_name,
-                    task_type="RETRIEVAL_QUERY",
-                )
+            self._query_client = create_gemini_embeddings_client(
+                model_name=self.model_name,
+                task_type="RETRIEVAL_QUERY",
             )
         return self._query_client
 

@@ -170,6 +170,7 @@ def test_production_settings_enforce_secret_key_debug_false_and_mongodb() -> Non
 
     with pytest.raises(ValueError, match="SECRET_KEY"):
         Settings(
+            _env_file=None,
             ENVIRONMENT="production",
             DEBUG=False,
             MONGODB_URI="mongodb+srv://cluster0.example.mongodb.net/",
