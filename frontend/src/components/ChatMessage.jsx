@@ -7,11 +7,22 @@ export default function ChatMessage({ message, onSelectCitation }) {
   if (isUser) {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-2xl rounded-br-sm bg-[#164E3D] px-4 py-3 text-sm text-white shadow-sm">
+        <div
+          className={`max-w-[85%] rounded-2xl rounded-br-sm px-4 py-3 text-sm text-white shadow-sm ${
+            message.isFailed ? "bg-[#164E3D]/80 ring-1 ring-red-400/70" : "bg-[#164E3D]"
+          }`}
+        >
           <p className="whitespace-pre-line leading-relaxed">{message.content}</p>
           <div className="mt-1.5 flex items-center justify-end gap-1 text-[11px] text-[#DCE9D9]/80">
             <span>{message.timestamp}</span>
-            <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            {message.isFailed ? (
+              <span className="inline-flex items-center gap-0.5 text-red-200">
+                <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                Not delivered
+              </span>
+            ) : (
+              <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
           </div>
         </div>
       </div>

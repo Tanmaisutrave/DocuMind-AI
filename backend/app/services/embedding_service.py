@@ -1,8 +1,10 @@
 """Google Gemini embedding service with batching, deduplication, pacing, and Google-directed retries."""
 
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import hashlib
 import logging
 import math
 import re
@@ -12,6 +14,7 @@ from typing import Any, Callable, Protocol, Sequence
 
 from fastapi import status
 from google.genai.errors import APIError as GoogleAPIError
+import httpx
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from tenacity import (
     RetryCallState,
@@ -21,9 +24,11 @@ from tenacity import (
     wait_exponential_jitter,
 )
 import tenacity.nap
+from tenacity.stop import stop_base
 from tenacity.wait import wait_base
 
 from app.core.config import settings
+from app.core.diagnostics import get_request_id
 from app.core.exceptions import AppException, ConfigurationError
 from app.services.chunking_service import compute_content_hash
 
@@ -33,8 +38,19 @@ _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._:/+-]")
 _DURATION_SECONDS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s?\s*$", re.IGNORECASE)
 _MAX_DIAGNOSTIC_TOKEN_LEN = 160
 _PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+_QUERY_CACHE_MAX_SIZE = 128
+_QUERY_CACHE_TTL_SECONDS = 300.0
 
 logger = logging.getLogger(__name__)
+
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_EMBEDDING_CACHE: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+
+
+def clear_query_embedding_cache() -> None:
+    """Clear the process-local query embedding TTL cache."""
+    with _QUERY_CACHE_LOCK:
+        _QUERY_EMBEDDING_CACHE.clear()
 
 
 class EmbeddingClient(Protocol):
@@ -171,6 +187,47 @@ class GoogleDirectedRetryWait(wait_base):
         return wait_seconds
 
 
+def _exception_chain_has_timeout(exc: BaseException) -> bool:
+    """Return True if exc or its cause/context chain represents an upstream timeout."""
+    timeout_markers = ("timeout", "timed out", "deadline_exceeded", "deadline exceeded", "408", "504")
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen and len(seen) < 10:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, httpx.TimeoutException)):
+            return True
+        code = getattr(current, "code", None)
+        if isinstance(code, int) and code in (408, 504):
+            return True
+        rpc_status = str(getattr(current, "status", "") or "").upper()
+        if rpc_status == "DEADLINE_EXCEEDED":
+            return True
+        msg = str(current).lower()
+        if any(marker in msg for marker in timeout_markers):
+            return True
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return False
+
+
+class _StopWhenDeadlineInsufficient(stop_base):
+    """Stop retrying immediately when wait + next attempt would breach request deadline."""
+
+    def __init__(
+        self,
+        deadline_at: float,
+        wait_strategy: GoogleDirectedRetryWait,
+        min_call_budget_seconds: float = 4.0,
+    ) -> None:
+        self._deadline_at = deadline_at
+        self._wait_strategy = wait_strategy
+        self._min_call_budget = min_call_budget_seconds
+
+    def __call__(self, retry_state: RetryCallState) -> bool:
+        remaining = self._deadline_at - time.monotonic()
+        wait_seconds, _source = self._wait_strategy.resolve_wait_with_source(retry_state)
+        return (wait_seconds + self._min_call_budget) >= remaining
+
+
 def _is_transient_api_error(exc: BaseException) -> bool:
     """Detect rate-limit (429 / quota) or transient network/server errors worth retrying."""
     # Never retry permanent HTTP client failures detected via SDK exception codes
@@ -182,6 +239,9 @@ def _is_transient_api_error(exc: BaseException) -> bool:
         if isinstance(code, int) and code in _PERMANENT_HTTP_STATUS_CODES:
             return False
         current = current.__cause__ if current.__cause__ is not None else current.__context__
+
+    if isinstance(exc, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.ConnectError)):
+        return True
 
     text = str(exc).lower()
     permanent_markers = (
@@ -206,11 +266,14 @@ def _is_transient_api_error(exc: BaseException) -> bool:
         "503",
         "502",
         "500",
+        "504",
+        "408",
         "timeout",
         "timed out",
+        "deadline_exceeded",
         "connection reset",
     )
-    return isinstance(exc, (TimeoutError, ConnectionError)) or any(
+    return _exception_chain_has_timeout(exc) or any(
         marker in text for marker in transient_markers
     )
 
@@ -415,18 +478,55 @@ def _classify_embedding_error(
     context: dict[str, Any] | None = None,
 ) -> AppException:
     """Convert raw Gemini SDK/network errors into safe, actionable AppExceptions."""
+    diag = extract_safe_embedding_diagnostics(exc, context=context)
+    http_code = diag.get("http_status")
+    rpc_status = (diag.get("rpc_status") or "").upper()
     msg = str(exc).lower()
-    if "429" in msg or "rate limit" in msg or "resource_exhausted" in msg or "quota" in msg:
+
+    if (
+        http_code == status.HTTP_429_TOO_MANY_REQUESTS
+        or rpc_status == "RESOURCE_EXHAUSTED"
+        or "429" in msg
+        or "rate limit" in msg
+        or "resource_exhausted" in msg
+        or "quota" in msg
+    ):
         classified = AppException(
             message="Gemini embedding API rate limit or quota exceeded. Please retry shortly.",
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             code="embedding_rate_limited",
         )
-    elif "api key" in msg or "401" in msg or "403" in msg or "permission_denied" in msg:
+    elif (
+        http_code in (401, 403)
+        or rpc_status in ("UNAUTHENTICATED", "PERMISSION_DENIED")
+        or "api key" in msg
+        or "401" in msg
+        or "403" in msg
+        or "permission_denied" in msg
+        or "unauthenticated" in msg
+    ):
         classified = AppException(
             message="Gemini API authentication failed. Verify GEMINI_API_KEY in backend/.env.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="embedding_auth_failed",
+        )
+    elif _exception_chain_has_timeout(exc):
+        classified = AppException(
+            message="The Gemini embedding request timed out. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="embedding_timeout",
+        )
+    elif (
+        http_code in (400, 404)
+        or rpc_status in ("INVALID_ARGUMENT", "NOT_FOUND")
+        or "400" in msg
+        or "404" in msg
+        or "invalid_argument" in msg
+    ):
+        classified = AppException(
+            message="Gemini embedding request rejected due to invalid configuration or model.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="embedding_invalid_request",
         )
     else:
         classified = AppException(
@@ -436,12 +536,17 @@ def _classify_embedding_error(
         )
 
     try:
-        diag = extract_safe_embedding_diagnostics(exc, context=context)
+        ctx = context or {}
+        req_id = _sanitize_meta_token(ctx.get("request_id"), max_len=64) or get_request_id()
+        stage = _sanitize_meta_token(ctx.get("stage"), max_len=32) or "embedding"
+        duration_ms = ctx.get("duration_ms")
         logger.warning(
-            "gemini_embedding_failed operation=%s model=%s app_code=%s "
+            "gemini_embedding_failed request_id=%s stage=%s operation=%s model=%s app_code=%s "
             "http_status=%s rpc_status=%s quota_scope=%s quota_metric=%s quota_id=%s "
-            "retry_delay=%s retry_after=%s exception_chain=%s "
+            "retry_delay=%s retry_after=%s exception_chain=%s duration_ms=%s "
             "batch_index=%s batch_count=%s batch_text_count=%s",
+            req_id,
+            stage,
             diag["operation"],
             diag["model"],
             classified.code,
@@ -453,6 +558,7 @@ def _classify_embedding_error(
             diag["retry_delay"] or "none",
             diag["retry_after"] or "none",
             diag["exception_chain"],
+            f"{float(duration_ms):.1f}" if isinstance(duration_ms, (int, float)) else "unknown",
             diag["batch_index"] if diag["batch_index"] is not None else "unknown",
             diag["batch_count"] if diag["batch_count"] is not None else "unknown",
             diag["batch_text_count"] if diag["batch_text_count"] is not None else "unknown",
@@ -529,9 +635,11 @@ class EmbeddingService:
         self,
         operation: str,
         fn: Callable[[], Any],
+        deadline_at: float | None = None,
     ) -> Any:
         """Acquire shared rate limiter per attempt and honor Google-directed retry delays."""
         max_attempts = max(1, int(settings.EMBEDDING_MAX_RETRY_ATTEMPTS))
+        req_id = get_request_id()
 
         def _before_sleep(retry_state: RetryCallState) -> None:
             exc = retry_state.outcome.exception() if retry_state.outcome else None
@@ -544,8 +652,9 @@ class EmbeddingService:
                 retry_state
             )
             logger.info(
-                "gemini_embedding_retry_scheduled operation=%s model=%s attempt=%s "
-                "max_attempts=%s wait_seconds=%.2f wait_source=%s quota_scope=%s",
+                "gemini_embedding_retry_scheduled request_id=%s stage=embedding operation=%s "
+                "model=%s attempt=%s max_attempts=%s wait_seconds=%.2f wait_source=%s quota_scope=%s",
+                req_id,
                 operation,
                 self.model_name,
                 retry_state.attempt_number,
@@ -555,9 +664,17 @@ class EmbeddingService:
                 diag.get("quota_scope", "unknown"),
             )
 
+        stop_strategy: stop_base = stop_after_attempt(max_attempts)
+        if deadline_at is not None:
+            stop_strategy = stop_strategy | _StopWhenDeadlineInsufficient(
+                deadline_at=deadline_at,
+                wait_strategy=self._retry_wait,
+                min_call_budget_seconds=4.0,
+            )
+
         retrying = Retrying(
             retry=retry_if_exception(_is_transient_api_error),
-            stop=stop_after_attempt(max_attempts),
+            stop=stop_strategy,
             wait=self._retry_wait,
             sleep=tenacity.nap.sleep,
             before_sleep=_before_sleep,
@@ -577,11 +694,16 @@ class EmbeddingService:
             lambda: client.embed_documents(texts),
         )
 
-    def _embed_query_with_retry(self, query: str) -> list[float]:
+    def _embed_query_with_retry(
+        self,
+        query: str,
+        deadline_at: float | None = None,
+    ) -> list[float]:
         client = self._get_query_client()
         return self._run_with_pacing_and_retry(
             "embed_query",
             lambda: client.embed_query(query),
+            deadline_at=deadline_at,
         )
 
     def _plan_document_batches(
@@ -685,8 +807,22 @@ class EmbeddingService:
 
         return [hash_cache[digest] for digest in hashes]
 
-    def embed_query(self, query: str) -> list[float]:
-        """Embed a single search query with rate-limit retry handling."""
+    def _query_cache_key(self, normalized_query: str) -> str:
+        client_tag = (
+            "default_gemini"
+            if self._query_client is None
+            else f"custom:{id(self._query_client)}"
+        )
+        raw = f"{client_tag}|{self.model_name}|{' '.join(normalized_query.split())}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def embed_query(
+        self,
+        query: str,
+        deadline_at: float | None = None,
+        use_cache: bool = True,
+    ) -> list[float]:
+        """Embed a single search query with TTL cache, pacing, and deadline-aware retries."""
         cleaned = query.strip()
         if not cleaned:
             raise AppException(
@@ -694,18 +830,45 @@ class EmbeddingService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 code="empty_query",
             )
+
+        cache_key = self._query_cache_key(cleaned) if use_cache else None
+        if cache_key is not None:
+            now_ts = time.monotonic()
+            with _QUERY_CACHE_LOCK:
+                cached_entry = _QUERY_EMBEDDING_CACHE.get(cache_key)
+                if cached_entry is not None:
+                    cached_at, cached_vec = cached_entry
+                    if (now_ts - cached_at) <= _QUERY_CACHE_TTL_SECONDS:
+                        _QUERY_EMBEDDING_CACHE.move_to_end(cache_key)
+                        return list(cached_vec)
+                    _QUERY_EMBEDDING_CACHE.pop(cache_key, None)
+
+        started = time.monotonic()
         try:
-            return self._embed_query_with_retry(cleaned)
+            vector = self._embed_query_with_retry(cleaned, deadline_at=deadline_at)
         except AppException:
             raise
         except Exception as exc:
+            duration_ms = (time.monotonic() - started) * 1000.0
             raise _classify_embedding_error(
                 exc,
                 context={
+                    "request_id": get_request_id(),
+                    "stage": "query_embedding",
                     "operation": "embed_query",
                     "model": self.model_name,
+                    "duration_ms": duration_ms,
                     "batch_index": 1,
                     "batch_count": 1,
                     "batch_text_count": 1,
                 },
             ) from exc
+
+        if cache_key is not None:
+            with _QUERY_CACHE_LOCK:
+                _QUERY_EMBEDDING_CACHE[cache_key] = (time.monotonic(), list(vector))
+                _QUERY_EMBEDDING_CACHE.move_to_end(cache_key)
+                while len(_QUERY_EMBEDDING_CACHE) > _QUERY_CACHE_MAX_SIZE:
+                    _QUERY_EMBEDDING_CACHE.popitem(last=False)
+
+        return vector

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import time
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -12,6 +13,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import PyMongoError
 from starlette.concurrency import run_in_threadpool
 
+from app.core.diagnostics import get_request_id
 from app.core.exceptions import AppException
 from app.database.indexes import (
     DOCUMENT_CHUNKS_COLLECTION,
@@ -369,10 +371,12 @@ async def semantic_search_documents(
     document_ids: list[str] | None = None,
     top_k: int = 5,
     embedding_service: EmbeddingService | None = None,
+    deadline_at: float | None = None,
 ) -> tuple[str, list[SearchResultItem]]:
     """Search an owner's FAISS index and hydrate matching MongoDB document chunks."""
     embedder = embedding_service or EmbeddingService()
     active_model = embedder.model_name
+    req_id = get_request_id()
 
     allowed_chunk_ids: set[int] | None = None
     if document_ids is not None:
@@ -386,16 +390,50 @@ async def semantic_search_documents(
         if not allowed_chunk_ids:
             return active_model, []
 
-    query_vector = await run_in_threadpool(embedder.embed_query, query)
-    hits = await run_in_threadpool(
-        search_owner_index,
-        owner_id=owner_id,
-        query_embedding=query_vector,
-        top_k=top_k,
-        allowed_chunk_ids=allowed_chunk_ids,
-        expected_embedding_model=active_model,
-    )
+    embed_started = time.monotonic()
+    if deadline_at is not None:
+        query_vector = await run_in_threadpool(
+            embedder.embed_query,
+            query,
+            deadline_at=deadline_at,
+        )
+    else:
+        query_vector = await run_in_threadpool(embedder.embed_query, query)
+    embed_ms = (time.monotonic() - embed_started) * 1000.0
+
+    faiss_started = time.monotonic()
+    try:
+        hits = await run_in_threadpool(
+            search_owner_index,
+            owner_id=owner_id,
+            query_embedding=query_vector,
+            top_k=top_k,
+            allowed_chunk_ids=allowed_chunk_ids,
+            expected_embedding_model=active_model,
+        )
+    except AppException as exc:
+        faiss_ms = (time.monotonic() - faiss_started) * 1000.0
+        logger.warning(
+            "rag_stage_failed request_id=%s stage=faiss_retrieval operation=search_owner_index "
+            "model=%s app_code=%s http_status=%s duration_ms=%.1f",
+            req_id,
+            active_model,
+            exc.code,
+            exc.status_code,
+            faiss_ms,
+        )
+        raise
+    faiss_ms = (time.monotonic() - faiss_started) * 1000.0
+
     if not hits:
+        logger.info(
+            "rag_retrieval_completed request_id=%s stage=faiss_retrieval model=%s "
+            "embed_ms=%.1f faiss_ms=%.1f hits=0",
+            req_id,
+            active_model,
+            embed_ms,
+            faiss_ms,
+        )
         return active_model, []
 
     hit_ids = [h.chunk_id for h in hits]
@@ -408,6 +446,7 @@ async def semantic_search_documents(
         return active_model, []
 
     referenced_doc_ids = list({chunk.document_id for chunk in chunks_by_faiss.values()})
+    mongo_started = time.monotonic()
     try:
         doc_cursor = mongo_db[DOCUMENTS_COLLECTION].find(
             {"_id": {"$in": referenced_doc_ids}, "owner_id": owner_id},
@@ -415,11 +454,29 @@ async def semantic_search_documents(
         )
         doc_rows = await doc_cursor.to_list(length=len(referenced_doc_ids))
     except PyMongoError as exc:
+        mongo_ms = (time.monotonic() - mongo_started) * 1000.0
+        logger.warning(
+            "rag_stage_failed request_id=%s stage=mongodb_retrieval operation=hydrate_documents "
+            "app_code=database_unavailable http_status=503 exception_class=%s duration_ms=%.1f",
+            req_id,
+            type(exc).__name__,
+            mongo_ms,
+        )
         raise AppException(
             message="Database service is temporarily unavailable.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="database_unavailable",
         ) from exc
+
+    logger.info(
+        "rag_retrieval_completed request_id=%s stage=faiss_retrieval model=%s "
+        "embed_ms=%.1f faiss_ms=%.1f hits=%d",
+        req_id,
+        active_model,
+        embed_ms,
+        faiss_ms,
+        len(hits),
+    )
 
     filenames_by_doc_id = {
         str(row["_id"]): str(row["original_filename"]) for row in doc_rows

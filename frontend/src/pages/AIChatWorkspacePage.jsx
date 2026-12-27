@@ -31,6 +31,14 @@ import EmptyState from "../components/EmptyState";
 import ConfirmationModal from "../components/ConfirmationModal";
 import { chatApi, documentsApi } from "../api/endpoints";
 import { mapApiDocumentToUi } from "../utils/documentMapper";
+import {
+  applyFailedChatTurn,
+  applySuccessfulChatTurn,
+  buildOptimisticUserMessage,
+  createSubmissionLock,
+  formatChatErrorMessage,
+  revertCanceledChatTurn,
+} from "../utils/chatSubmitState";
 
 const LAYOUT_PRESETS = [
   { id: "balanced", label: "Balanced" },
@@ -97,6 +105,11 @@ export default function AIChatWorkspacePage() {
   const [messages, setMessages] = useState([]);
   const [asking, setAsking] = useState(false);
   const [chatError, setChatError] = useState("");
+  const submissionLockRef = useRef(null);
+  if (submissionLockRef.current === null) {
+    submissionLockRef.current = createSubmissionLock();
+  }
+  const activeChatControllerRef = useRef(null);
 
   // Layout state
   const [leftCollapsed, setLeftCollapsed] = useState(false);
@@ -158,6 +171,10 @@ export default function AIChatWorkspacePage() {
 
   const loadSessionMessages = useCallback(
     async (sessionId) => {
+      if (activeChatControllerRef.current) {
+        activeChatControllerRef.current.abort();
+        activeChatControllerRef.current = null;
+      }
       if (!sessionId) {
         setMessages([]);
         return;
@@ -215,6 +232,12 @@ export default function AIChatWorkspacePage() {
   useEffect(() => {
     fetchDocuments();
     fetchSessions();
+    return () => {
+      if (activeChatControllerRef.current) {
+        activeChatControllerRef.current.abort();
+        activeChatControllerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -296,6 +319,10 @@ export default function AIChatWorkspacePage() {
   };
 
   const handleCreateNewChat = async () => {
+    if (activeChatControllerRef.current) {
+      activeChatControllerRef.current.abort();
+      activeChatControllerRef.current = null;
+    }
     setChatError("");
     try {
       const { data } = await chatApi.createSession({});
@@ -361,56 +388,69 @@ export default function AIChatWorkspacePage() {
   };
 
   const handleSendQuestion = async (questionText) => {
-    if (asking) return;
+    const trimmedQuestion = (questionText || "").trim();
+    if (!trimmedQuestion) return;
+    if (asking || !submissionLockRef.current.tryAcquire()) return;
+
     if (indexedDocuments.length === 0) {
+      submissionLockRef.current.release();
       setChatError("Upload and index at least one PDF document before asking questions.");
       return;
     }
     if (!askAllMode && selectedDocIds.length === 0) {
+      submissionLockRef.current.release();
       setChatError("Select at least one indexed PDF or enable Search All Indexed.");
       return;
     }
+
+    const controller = new AbortController();
+    activeChatControllerRef.current = controller;
 
     setChatError("");
     setAsking(true);
 
     let targetSessionId = activeSessionId;
-    const optimisticUserId = `pending-user-${Date.now()}`;
-    const optimisticMsg = {
-      id: optimisticUserId,
-      role: "user",
-      timestamp: new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      content: questionText,
-    };
+    const nowTime = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    const optimisticMsg = buildOptimisticUserMessage(trimmedQuestion, nowTime);
+    const optimisticUserId = optimisticMsg.id;
 
     setMessages((prev) => [...prev, optimisticMsg]);
 
     try {
       if (!targetSessionId) {
         const created = await chatApi.createSession({});
+        if (controller.signal.aborted) {
+          return;
+        }
         targetSessionId = created.data.id;
         setActiveSessionId(targetSessionId);
         setSessions((prev) => [created.data, ...prev]);
       }
 
-      const { data } = await chatApi.sendSessionMessage(targetSessionId, {
-        question: questionText,
-        document_ids: askAllMode ? null : selectedDocIds,
-        ask_all: askAllMode,
-        top_k: 5,
-      });
+      const { data } = await chatApi.sendSessionMessage(
+        targetSessionId,
+        {
+          question: trimmedQuestion,
+          document_ids: askAllMode ? null : selectedDocIds,
+          ask_all: askAllMode,
+          top_k: 5,
+        },
+        { signal: controller.signal }
+      );
+
+      if (controller.signal.aborted) {
+        return;
+      }
 
       const savedUserUi = mapSessionMessageToUi(data.user_message);
       const savedAssistantUi = mapSessionMessageToUi(data.assistant_message);
 
-      setMessages((prev) => [
-        ...prev.filter((m) => m.id !== optimisticUserId),
-        savedUserUi,
-        savedAssistantUi,
-      ]);
+      setMessages((prev) =>
+        applySuccessfulChatTurn(prev, optimisticUserId, savedUserUi, savedAssistantUi)
+      );
 
       setSessions((prev) => {
         const without = prev.filter((s) => s.id !== data.session.id);
@@ -421,24 +461,25 @@ export default function AIChatWorkspacePage() {
         handleCitationJump(savedAssistantUi.citations[0]);
       }
     } catch (err) {
-      const errorMessage =
-        err?.message ||
-        "Failed to generate an answer. Verify your backend and Gemini API key.";
+      if (err?.isCanceled || controller.signal.aborted) {
+        setMessages((prev) => revertCanceledChatTurn(prev, optimisticUserId));
+        return;
+      }
+
+      const errorMessage = formatChatErrorMessage(err);
+      const errTime = new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
       setChatError(errorMessage);
-      setMessages((prev) => [
-        ...prev.filter((m) => m.id !== optimisticUserId),
-        {
-          id: `err-${Date.now()}`,
-          role: "assistant",
-          timestamp: new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-          content: errorMessage,
-          isError: true,
-        },
-      ]);
+      setMessages((prev) =>
+        applyFailedChatTurn(prev, optimisticUserId, errorMessage, errTime)
+      );
     } finally {
+      if (activeChatControllerRef.current === controller) {
+        activeChatControllerRef.current = null;
+      }
+      submissionLockRef.current.release();
       setAsking(false);
     }
   };

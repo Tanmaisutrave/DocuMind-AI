@@ -1,6 +1,8 @@
 import apiClient from "./client";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
+// Coordinated with backend RAG_REQUEST_DEADLINE_SECONDS (60s) + network response buffer.
+export const CHAT_REQUEST_TIMEOUT_MS = 75000;
 
 export const healthApi = {
   check: (probeDb = false) =>
@@ -48,10 +50,21 @@ export const chatApi = {
   renameSession: (sessionId, payload) =>
     apiClient.patch(`/chat/sessions/${sessionId}`, payload),
   deleteSession: (sessionId) => apiClient.delete(`/chat/sessions/${sessionId}`),
-  sendSessionMessage: (sessionId, payload) =>
-    apiClient.post(`/chat/sessions/${sessionId}/messages`, payload),
-  ask: (payload) => apiClient.post("/chat/ask", payload),
-  askAll: (payload) => apiClient.post("/chat/ask-all", payload),
+  sendSessionMessage: (sessionId, payload, config = {}) =>
+    apiClient.post(`/chat/sessions/${sessionId}/messages`, payload, {
+      timeout: CHAT_REQUEST_TIMEOUT_MS,
+      ...config,
+    }),
+  ask: (payload, config = {}) =>
+    apiClient.post("/chat/ask", payload, {
+      timeout: CHAT_REQUEST_TIMEOUT_MS,
+      ...config,
+    }),
+  askAll: (payload, config = {}) =>
+    apiClient.post("/chat/ask-all", payload, {
+      timeout: CHAT_REQUEST_TIMEOUT_MS,
+      ...config,
+    }),
 };
 
 export const collectionsApi = {

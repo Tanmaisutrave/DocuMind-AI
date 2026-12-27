@@ -1,0 +1,92 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  applyFailedChatTurn,
+  applySuccessfulChatTurn,
+  buildOptimisticUserMessage,
+  createSubmissionLock,
+  formatChatErrorMessage,
+  revertCanceledChatTurn,
+} from "../src/utils/chatSubmitState.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FRONTEND_ROOT = path.resolve(__dirname, "..");
+
+test("13. Frontend chat error handling preserves user message and never shows fake success", () => {
+  const optimistic = buildOptimisticUserMessage("What is the revenue growth?", "10:00 AM", 101);
+  const initialMessages = [optimistic];
+
+  const timeoutMsg = formatChatErrorMessage({
+    isTimeout: true,
+    code: "request_timeout",
+    status: 504,
+    message: "The request timed out while waiting for a response. Please try again.",
+  });
+  assert.match(timeoutMsg, /timed out/i);
+
+  const afterFailure = applyFailedChatTurn(initialMessages, optimistic.id, timeoutMsg, "10:01 AM", 202);
+  assert.equal(afterFailure.length, 2);
+  // User question is NOT discarded silently
+  assert.equal(afterFailure[0].role, "user");
+  assert.equal(afterFailure[0].content, "What is the revenue growth?");
+  assert.equal(afterFailure[0].isFailed, true);
+  // Assistant bubble is marked as error, not a successful AI answer
+  assert.equal(afterFailure[1].role, "assistant");
+  assert.equal(afterFailure[1].isError, true);
+  assert.equal(afterFailure[1].content, timeoutMsg);
+
+  // Verify specific status formatting
+  assert.match(
+    formatChatErrorMessage({ code: "embedding_rate_limited", status: 429 }),
+    /rate limit/i
+  );
+  assert.match(
+    formatChatErrorMessage({ code: "embedding_model_mismatch", status: 409 }),
+    /does not match|mismatch/i
+  );
+});
+
+test("14. Loading state, abort revert, and successful turn replacement work cleanly", () => {
+  const optimistic = buildOptimisticUserMessage("Explain vector search.", "10:05 AM", 303);
+  const aborted = revertCanceledChatTurn([optimistic], optimistic.id);
+  assert.deepEqual(aborted, []);
+
+  const savedUser = { id: "msg-1", role: "user", content: "Explain vector search.", timestamp: "10:05 AM" };
+  const savedAssistant = { id: "msg-2", role: "assistant", content: "FAISS searches vectors.", timestamp: "10:05 AM", citations: [] };
+  const succeeded = applySuccessfulChatTurn([optimistic], optimistic.id, savedUser, savedAssistant);
+  assert.equal(succeeded.length, 2);
+  assert.equal(succeeded[0].id, "msg-1");
+  assert.equal(succeeded[1].id, "msg-2");
+});
+
+test("15. Duplicate submission prevention blocks concurrent double-submit before releasing", () => {
+  const lock = createSubmissionLock();
+  assert.equal(lock.isLocked(), false);
+  assert.equal(lock.tryAcquire(), true);
+  assert.equal(lock.isLocked(), true);
+  // Second submit in same render tick must be rejected
+  assert.equal(lock.tryAcquire(), false);
+  lock.release();
+  assert.equal(lock.isLocked(), false);
+  assert.equal(lock.tryAcquire(), true);
+});
+
+test("Coordinated timeout configuration and cancellation handling exist in API client & endpoints", () => {
+  const clientSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/api/client.js"), "utf8");
+  const endpointsSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/api/endpoints.js"), "utf8");
+  const workspaceSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, "src/pages/AIChatWorkspacePage.jsx"),
+    "utf8"
+  );
+
+  assert.match(clientSrc, /timeout:\s*45000/);
+  assert.match(clientSrc, /request_canceled/);
+  assert.match(clientSrc, /request_timeout/);
+  assert.match(endpointsSrc, /CHAT_REQUEST_TIMEOUT_MS\s*=\s*75000/);
+  assert.match(workspaceSrc, /submissionLockRef/);
+  assert.match(workspaceSrc, /finally\s*\{[\s\S]*submissionLockRef\.current\.release\(\)[\s\S]*setAsking\(false\)/);
+});

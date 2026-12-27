@@ -51,7 +51,27 @@ apiClient.interceptors.request.use(
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
-    const statusCode = error?.response?.status ?? null;
+    const isCanceled =
+      axios.isCancel(error) ||
+      error?.code === "ERR_CANCELED" ||
+      error?.name === "CanceledError";
+
+    if (isCanceled) {
+      return Promise.reject({
+        status: null,
+        code: "request_canceled",
+        isCanceled: true,
+        isTimeout: false,
+        message: "Request was canceled.",
+        raw: error,
+      });
+    }
+
+    const isTimeout =
+      error?.code === "ECONNABORTED" ||
+      /timeout of \d+ms exceeded/i.test(error?.message || "");
+
+    const statusCode = error?.response?.status ?? (isTimeout ? 504 : null);
     const requestUrl = error?.config?.url || "";
     const isAuthProbe =
       requestUrl.includes("/auth/login") ||
@@ -63,15 +83,20 @@ apiClient.interceptors.response.use(
     }
 
     const detail = error?.response?.data?.detail;
-    const message =
-      error?.response?.data?.error?.message ||
-      (typeof detail === "string" ? detail : null) ||
-      error?.message ||
-      "An unexpected network error occurred.";
+    const message = isTimeout
+      ? "The request timed out while waiting for a response. Please try again."
+      : error?.response?.data?.error?.message ||
+        (typeof detail === "string" ? detail : null) ||
+        error?.message ||
+        "An unexpected network error occurred.";
 
     return Promise.reject({
       status: statusCode,
-      code: error?.response?.data?.error?.code ?? "network_error",
+      code:
+        error?.response?.data?.error?.code ??
+        (isTimeout ? "request_timeout" : "network_error"),
+      isCanceled: false,
+      isTimeout,
       message,
       raw: error,
     });

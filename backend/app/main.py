@@ -13,6 +13,7 @@ from app.api.v1.endpoints.health import (
 )
 from app.api.v1.router import api_router
 from app.core.config import Settings, settings
+from app.core.diagnostics import request_id_ctx, resolve_request_id
 from app.core.exceptions import register_exception_handlers
 from app.database.mongo import shutdown_mongo, startup_mongo
 from app.schemas.common import HealthResponse, ReadinessResponse, RootResponse
@@ -53,6 +54,17 @@ def create_application(cfg: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def attach_request_correlation_id(request: Request, call_next):
+        req_id = resolve_request_id(request.headers.get("X-Request-ID"))
+        token = request_id_ctx.set(req_id)
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            return response
+        finally:
+            request_id_ctx.reset(token)
 
     register_exception_handlers(app)
 

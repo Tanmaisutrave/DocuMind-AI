@@ -11,12 +11,13 @@ from datetime import datetime, timezone
 import math
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
 from pymongo import AsyncMongoClient
 
-from app.core.config import settings
+from app.core.config import _is_placeholder_value, settings
 from app.database.indexes import (
     DOCUMENT_PAGES_COLLECTION,
     DOCUMENTS_COLLECTION,
@@ -54,9 +55,28 @@ def _require_live_gemini_and_mongo_uri() -> str:
             "TEST_MONGODB_URI is required: a dedicated test MongoDB connection is mandatory "
             "for live Gemini integration tests (MONGODB_URI fallback is disabled)."
         )
+    if (uri.startswith('"') and uri.endswith('"')) or (uri.startswith("'") and uri.endswith("'")):
+        pytest.fail(
+            "TEST_MONGODB_URI must not include surrounding quotes; re-set the raw URI."
+        )
+    if _is_placeholder_value(uri):
+        pytest.fail(
+            "TEST_MONGODB_URI contains an unfilled placeholder (such as <db_password>); "
+            "replace it with the actual rotated password."
+        )
     if not uri.startswith(("mongodb://", "mongodb+srv://")):
         pytest.fail(
             "TEST_MONGODB_URI must use a valid mongodb:// or mongodb+srv:// connection scheme."
+        )
+    parsed = urlsplit(uri)
+    if not parsed.hostname:
+        pytest.fail("TEST_MONGODB_URI must include a valid MongoDB hostname.")
+    if any(ch.isspace() for ch in uri):
+        pytest.fail("TEST_MONGODB_URI must not contain spaces or newlines.")
+    authority = parsed.netloc
+    if authority.count("@") > 1:
+        pytest.fail(
+            "TEST_MONGODB_URI has multiple '@' characters; URL-encode '@' in the password."
         )
     return uri
 
@@ -339,6 +359,26 @@ def test_live_gate_rejects_missing_test_mongodb_uri_and_disables_fallback(
         _require_live_gemini_and_mongo_uri()
     assert "dedicated test mongodb connection" in str(exc_blank.value).lower()
     assert sentinel_prod_uri not in str(exc_blank.value)
+
+    # 2b) Unfilled placeholder or missing hostname must fail without exposing secrets
+    monkeypatch.setenv(
+        "TEST_MONGODB_URI",
+        "mongodb+srv://tanmaysutrave_db_user:<db_password>@documindcluster.example.mongodb.net/",
+    )
+    with pytest.raises(pytest.fail.Exception) as exc_placeholder:
+        _require_live_gemini_and_mongo_uri()
+    assert "placeholder" in str(exc_placeholder.value).lower()
+    assert "tanmaysutrave_db_user" not in str(exc_placeholder.value)
+
+    monkeypatch.setenv("TEST_MONGODB_URI", "mongodb+srv://")
+    with pytest.raises(pytest.fail.Exception) as exc_nohost:
+        _require_live_gemini_and_mongo_uri()
+    assert "hostname" in str(exc_nohost.value).lower()
+
+    # Valid mongodb+srv syntax validates offline without network DNS lookups
+    srv_uri = "mongodb+srv://tanmaysutrave_db_user:SafeRotatedPass99@documindcluster.example.mongodb.net/"
+    monkeypatch.setenv("TEST_MONGODB_URI", srv_uri)
+    assert _require_live_gemini_and_mongo_uri() == srv_uri
 
     # 3) Explicit valid TEST_MONGODB_URI is returned rather than settings.MONGODB_URI
     dedicated_uri = "mongodb://localhost:27017"

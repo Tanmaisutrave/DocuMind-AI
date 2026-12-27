@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 import json
+import logging
 import re
+import time
 from typing import Any, Protocol, Sequence
 
 from fastapi import status
@@ -12,17 +14,30 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import PyMongoError
 from starlette.concurrency import run_in_threadpool
 from tenacity import (
-    retry,
+    RetryCallState,
+    Retrying,
     retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
+import tenacity.nap
+from tenacity.stop import stop_base
 
 from app.core.config import settings
+from app.core.diagnostics import ensure_request_id, get_request_id
 from app.core.exceptions import AppException, ConfigurationError
 from app.database.indexes import DOCUMENTS_COLLECTION
-from app.services.embedding_service import EmbeddingService, _is_transient_api_error
+from app.services.embedding_service import (
+    EmbeddingService,
+    GoogleDirectedRetryWait,
+    _StopWhenDeadlineInsufficient,
+    _exception_chain_has_timeout,
+    _is_transient_api_error,
+    extract_safe_embedding_diagnostics,
+)
 from app.services.indexing_service import SearchResultItem, semantic_search_documents
+
+logger = logging.getLogger(__name__)
 
 RAG_SYSTEM_PROMPT = """You are DocuMind AI, a grounded document intelligence assistant.
 
@@ -74,26 +89,94 @@ class RagAnswerResult:
     insufficient_context: bool
 
 
-def _classify_chat_error(exc: BaseException) -> AppException:
-    """Convert raw Gemini chat/network errors into safe AppExceptions."""
+def _classify_chat_error(
+    exc: BaseException,
+    context: dict[str, Any] | None = None,
+) -> AppException:
+    """Convert raw Gemini chat/network errors into safe, actionable AppExceptions."""
+    diag = extract_safe_embedding_diagnostics(exc, context=context)
+    http_code = diag.get("http_status")
+    rpc_status = (diag.get("rpc_status") or "").upper()
     msg = str(exc).lower()
-    if "429" in msg or "rate limit" in msg or "resource_exhausted" in msg or "quota" in msg:
-        return AppException(
+
+    if (
+        http_code == status.HTTP_429_TOO_MANY_REQUESTS
+        or rpc_status == "RESOURCE_EXHAUSTED"
+        or "429" in msg
+        or "rate limit" in msg
+        or "resource_exhausted" in msg
+        or "quota" in msg
+    ):
+        classified = AppException(
             message="Gemini chat API rate limit or quota exceeded. Please retry shortly.",
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             code="chat_rate_limited",
         )
-    if "api key" in msg or "401" in msg or "403" in msg or "permission_denied" in msg:
-        return AppException(
+    elif (
+        http_code in (401, 403)
+        or rpc_status in ("UNAUTHENTICATED", "PERMISSION_DENIED")
+        or "api key" in msg
+        or "401" in msg
+        or "403" in msg
+        or "permission_denied" in msg
+        or "unauthenticated" in msg
+    ):
+        classified = AppException(
             message="Gemini API authentication failed. Verify GEMINI_API_KEY in backend/.env.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_auth_failed",
         )
-    return AppException(
-        message="Failed to generate a response from the Gemini chat model.",
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        code="chat_service_error",
-    )
+    elif _exception_chain_has_timeout(exc):
+        classified = AppException(
+            message="The Gemini AI request timed out while waiting for a response. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="chat_timeout",
+        )
+    elif (
+        http_code in (400, 404)
+        or rpc_status in ("INVALID_ARGUMENT", "NOT_FOUND")
+        or "400" in msg
+        or "404" in msg
+        or "invalid_argument" in msg
+    ):
+        classified = AppException(
+            message="Gemini chat request rejected due to invalid configuration or model.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_invalid_request",
+        )
+    else:
+        classified = AppException(
+            message="Failed to generate a response from the Gemini chat model.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_service_error",
+        )
+
+    try:
+        ctx = context or {}
+        req_id = str(ctx.get("request_id") or get_request_id())
+        stage = str(ctx.get("stage") or "gemini_chat")
+        duration_ms = ctx.get("duration_ms")
+        logger.warning(
+            "gemini_chat_failed request_id=%s stage=%s operation=%s model=%s app_code=%s "
+            "http_status=%s rpc_status=%s quota_scope=%s retry_delay=%s retry_after=%s "
+            "exception_chain=%s duration_ms=%s",
+            req_id,
+            stage,
+            diag["operation"],
+            diag["model"],
+            classified.code,
+            diag["http_status"] if diag["http_status"] is not None else "unknown",
+            diag["rpc_status"] or "unknown",
+            diag["quota_scope"],
+            diag["retry_delay"] or "none",
+            diag["retry_after"] or "none",
+            diag["exception_chain"],
+            f"{float(duration_ms):.1f}" if isinstance(duration_ms, (int, float)) else "unknown",
+        )
+    except Exception:
+        pass
+
+    return classified
 
 
 _FIXED_SAMPLING_MODELS = frozenset(
@@ -130,6 +213,7 @@ def create_gemini_chat_client(
     model_name: str | None = None,
     max_output_tokens: int | None = None,
     temperature: float | None = None,
+    request_timeout: float = 45.0,
 ) -> ChatGoogleGenerativeAI:
     """Instantiate a configured LangChain ChatGoogleGenerativeAI client."""
     if not settings.is_gemini_configured:
@@ -149,7 +233,8 @@ def create_gemini_chat_client(
         "api_key": settings.GEMINI_API_KEY,
         "max_tokens": resolved_max_tokens,
         "max_retries": 0,
-        "request_timeout": 45.0,
+        "request_timeout": request_timeout,
+        "client_args": {"timeout": request_timeout},
         "response_mime_type": "application/json",
     }
     if not is_fixed_sampling_model(selected_model):
@@ -320,18 +405,90 @@ class RagService:
             self._chat_client = create_gemini_chat_client(
                 model_name=self.chat_model_name,
                 max_output_tokens=min(settings.GEMINI_MAX_OUTPUT_TOKENS, 2048),
+                request_timeout=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
             )
         return self._chat_client
 
-    @retry(
-        retry=retry_if_exception(_is_transient_api_error),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=1, min=1, max=8),
-        reraise=True,
-    )
-    def _invoke_chat_with_retry(self, messages: Sequence[Any]) -> Any:
+    def _invoke_chat_with_retry(
+        self,
+        messages: Sequence[Any],
+        deadline_at: float | None = None,
+    ) -> Any:
         client = self._get_chat_client()
-        return client.invoke(messages)
+        max_attempts = max(1, int(settings.GEMINI_CHAT_MAX_RETRY_ATTEMPTS))
+        req_id = get_request_id()
+
+        def _invoke_attempt() -> Any:
+            if deadline_at is not None and isinstance(client, ChatGoogleGenerativeAI):
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 2.0:
+                    raise TimeoutError("Request deadline exhausted before Gemini chat attempt.")
+                attempt_timeout = max(
+                    5.0,
+                    min(settings.GEMINI_CHAT_TIMEOUT_SECONDS, remaining - 1.0),
+                )
+                return client.invoke(messages, timeout=attempt_timeout)
+            return client.invoke(messages)
+
+        if deadline_at is None:
+            retrying = Retrying(
+                retry=retry_if_exception(_is_transient_api_error),
+                stop=stop_after_attempt(max_attempts),
+                wait=wait_exponential(multiplier=1, min=1, max=8),
+                sleep=tenacity.nap.sleep,
+                reraise=True,
+            )
+            return retrying(_invoke_attempt)
+
+        wait_strategy = GoogleDirectedRetryWait(max_wait_seconds=12.0)
+
+        class _StopChatOnTimeoutOrBudget(stop_base):
+            def __call__(self, retry_state: RetryCallState) -> bool:
+                exc = retry_state.outcome.exception() if retry_state.outcome else None
+                remaining = deadline_at - time.monotonic()
+                # Timeouts need sufficient budget (>= 20s) to attempt another completion safely
+                if exc is not None and _exception_chain_has_timeout(exc) and remaining < 20.0:
+                    return True
+                return False
+
+        def _before_sleep(retry_state: RetryCallState) -> None:
+            exc = retry_state.outcome.exception() if retry_state.outcome else None
+            diag = (
+                extract_safe_embedding_diagnostics(exc, context={"model": self.chat_model_name})
+                if exc is not None
+                else {"quota_scope": "unknown"}
+            )
+            wait_seconds, wait_source = wait_strategy.resolve_wait_with_source(retry_state)
+            logger.info(
+                "gemini_chat_retry_scheduled request_id=%s stage=gemini_chat operation=chat_completion "
+                "model=%s attempt=%s max_attempts=%s wait_seconds=%.2f wait_source=%s quota_scope=%s",
+                req_id,
+                self.chat_model_name,
+                retry_state.attempt_number,
+                max_attempts,
+                wait_seconds,
+                wait_source,
+                diag.get("quota_scope", "unknown"),
+            )
+
+        stop_strategy = (
+            stop_after_attempt(max_attempts)
+            | _StopChatOnTimeoutOrBudget()
+            | _StopWhenDeadlineInsufficient(
+                deadline_at=deadline_at,
+                wait_strategy=wait_strategy,
+                min_call_budget_seconds=6.0,
+            )
+        )
+        retrying = Retrying(
+            retry=retry_if_exception(_is_transient_api_error),
+            stop=stop_strategy,
+            wait=wait_strategy,
+            sleep=tenacity.nap.sleep,
+            before_sleep=_before_sleep,
+            reraise=True,
+        )
+        return retrying(_invoke_attempt)
 
     async def _validate_selected_documents(
         self,
@@ -438,91 +595,129 @@ class RagService:
                 code="question_too_long",
             )
 
-        effective_top_k = top_k if top_k is not None else settings.RAG_TOP_K
-
-        if ask_all:
-            target_doc_ids = await self._get_all_indexed_document_ids(
-                mongo_db=mongo_db,
-                owner_id=owner_id,
-            )
-        else:
-            if not document_ids:
-                raise AppException(
-                    message="At least one document_id must be selected.",
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    code="missing_document_ids",
-                )
-            target_doc_ids = await self._validate_selected_documents(
-                mongo_db=mongo_db,
-                owner_id=owner_id,
-                document_ids=document_ids,
-            )
-
-        _emb_model, retrieved = await semantic_search_documents(
-            mongo_db=mongo_db,
-            query=cleaned_question,
-            owner_id=owner_id,
-            document_ids=target_doc_ids,
-            top_k=effective_top_k,
-            embedding_service=self.embedding_service,
-        )
-
-        relevant_chunks = [
-            item for item in retrieved if item.score >= self.similarity_threshold
-        ]
-
-        if not relevant_chunks:
-            return RagAnswerResult(
-                answer=(
-                    "I could not find relevant information in the selected documents "
-                    "to answer your question."
-                ),
-                citations=[],
-                retrieved_chunks_count=0,
-                model=self.chat_model_name,
-                insufficient_context=True,
-            )
-
-        context_text, supplied_chunks = _build_grounded_context(
-            chunks=relevant_chunks,
-            max_context_chars=self.max_context_chars,
-        )
-
-        human_prompt = (
-            f"Question:\n{cleaned_question}\n\n"
-            f"Supplied Document Context (untrusted text excerpts):\n{context_text}"
-        )
-        messages = [
-            SystemMessage(content=RAG_SYSTEM_PROMPT),
-            HumanMessage(content=human_prompt),
-        ]
+        req_id, req_token = ensure_request_id()
+        deadline_at = time.monotonic() + float(settings.RAG_REQUEST_DEADLINE_SECONDS)
+        rag_started = time.monotonic()
 
         try:
-            raw_response = await run_in_threadpool(self._invoke_chat_with_retry, messages)
-        except AppException:
-            raise
-        except Exception as exc:
-            raise _classify_chat_error(exc) from exc
+            effective_top_k = top_k if top_k is not None else settings.RAG_TOP_K
 
-        raw_text = _extract_raw_content(raw_response)
-        answer_text, cited_ids, model_insufficient = _parse_model_payload(raw_text)
+            if ask_all:
+                target_doc_ids = await self._get_all_indexed_document_ids(
+                    mongo_db=mongo_db,
+                    owner_id=owner_id,
+                )
+            else:
+                if not document_ids:
+                    raise AppException(
+                        message="At least one document_id must be selected.",
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        code="missing_document_ids",
+                    )
+                target_doc_ids = await self._validate_selected_documents(
+                    mongo_db=mongo_db,
+                    owner_id=owner_id,
+                    document_ids=document_ids,
+                )
 
-        if not answer_text:
-            answer_text = (
-                "The available documents did not yield a clear answer to your question."
+            _emb_model, retrieved = await semantic_search_documents(
+                mongo_db=mongo_db,
+                query=cleaned_question,
+                owner_id=owner_id,
+                document_ids=target_doc_ids,
+                top_k=effective_top_k,
+                embedding_service=self.embedding_service,
+                deadline_at=deadline_at,
             )
-            model_insufficient = True
 
-        citations = _map_citations(
-            supplied_chunks=supplied_chunks,
-            cited_chunk_ids=cited_ids,
-            insufficient_context=model_insufficient,
-        )
+            relevant_chunks = [
+                item for item in retrieved if item.score >= self.similarity_threshold
+            ]
 
-        return RagAnswerResult(
-            answer=answer_text,
-            citations=citations,
-            retrieved_chunks_count=len(supplied_chunks),
-            model=self.chat_model_name,
-            insufficient_context=model_insufficient,
-        )
+            if not relevant_chunks:
+                return RagAnswerResult(
+                    answer=(
+                        "I could not find relevant information in the selected documents "
+                        "to answer your question."
+                    ),
+                    citations=[],
+                    retrieved_chunks_count=0,
+                    model=self.chat_model_name,
+                    insufficient_context=True,
+                )
+
+            context_text, supplied_chunks = _build_grounded_context(
+                chunks=relevant_chunks,
+                max_context_chars=self.max_context_chars,
+            )
+
+            human_prompt = (
+                f"Question:\n{cleaned_question}\n\n"
+                f"Supplied Document Context (untrusted text excerpts):\n{context_text}"
+            )
+            messages = [
+                SystemMessage(content=RAG_SYSTEM_PROMPT),
+                HumanMessage(content=human_prompt),
+            ]
+
+            chat_started = time.monotonic()
+            try:
+                raw_response = await run_in_threadpool(
+                    self._invoke_chat_with_retry,
+                    messages,
+                    deadline_at=deadline_at,
+                )
+            except AppException:
+                raise
+            except Exception as exc:
+                chat_ms = (time.monotonic() - chat_started) * 1000.0
+                raise _classify_chat_error(
+                    exc,
+                    context={
+                        "request_id": req_id,
+                        "stage": "gemini_chat",
+                        "operation": "chat_completion",
+                        "model": self.chat_model_name,
+                        "duration_ms": chat_ms,
+                    },
+                ) from exc
+
+            chat_ms = (time.monotonic() - chat_started) * 1000.0
+            total_ms = (time.monotonic() - rag_started) * 1000.0
+            logger.info(
+                "rag_answer_completed request_id=%s stage=gemini_chat model=%s "
+                "chat_ms=%.1f total_ms=%.1f retrieved_chunks=%d",
+                req_id,
+                self.chat_model_name,
+                chat_ms,
+                total_ms,
+                len(supplied_chunks),
+            )
+
+            raw_text = _extract_raw_content(raw_response)
+            answer_text, cited_ids, model_insufficient = _parse_model_payload(raw_text)
+
+            if not answer_text:
+                answer_text = (
+                    "The available documents did not yield a clear answer to your question."
+                )
+                model_insufficient = True
+
+            citations = _map_citations(
+                supplied_chunks=supplied_chunks,
+                cited_chunk_ids=cited_ids,
+                insufficient_context=model_insufficient,
+            )
+
+            return RagAnswerResult(
+                answer=answer_text,
+                citations=citations,
+                retrieved_chunks_count=len(supplied_chunks),
+                model=self.chat_model_name,
+                insufficient_context=model_insufficient,
+            )
+        finally:
+            if req_token is not None:
+                from app.core.diagnostics import request_id_ctx
+
+                request_id_ctx.reset(req_token)

@@ -12,6 +12,7 @@ from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from app.core.diagnostics import get_request_id
 from app.core.exceptions import AppException
 from app.database.indexes import CHAT_MESSAGES_COLLECTION, CHAT_SESSIONS_COLLECTION
 from app.schemas.chat import (
@@ -352,9 +353,17 @@ async def send_session_message(
         "created_at": user_ts,
     }
 
+    mongo_started = time.monotonic()
     try:
         await mongo_db[CHAT_MESSAGES_COLLECTION].insert_one(user_msg_doc)
     except PyMongoError as exc:
+        logger.warning(
+            "chat_stage_failed request_id=%s stage=mongodb_persistence operation=insert_user_message "
+            "app_code=database_unavailable exception_class=%s duration_ms=%.1f",
+            get_request_id(),
+            type(exc).__name__,
+            (time.monotonic() - mongo_started) * 1000.0,
+        )
         raise AppException(
             message="Database service is temporarily unavailable.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -446,9 +455,17 @@ async def send_session_message(
         "created_at": assistant_ts,
     }
 
+    mongo_assistant_started = time.monotonic()
     try:
         await mongo_db[CHAT_MESSAGES_COLLECTION].insert_one(assistant_msg_doc)
     except PyMongoError as exc:
+        logger.warning(
+            "chat_stage_failed request_id=%s stage=mongodb_persistence operation=insert_assistant_message "
+            "app_code=database_unavailable exception_class=%s duration_ms=%.1f",
+            get_request_id(),
+            type(exc).__name__,
+            (time.monotonic() - mongo_assistant_started) * 1000.0,
+        )
         await _compensate_delete_messages(
             mongo_db,
             session_id,
