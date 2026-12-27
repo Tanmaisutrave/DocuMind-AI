@@ -3,6 +3,8 @@ import apiClient from "./client";
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 // Coordinated with backend RAG_REQUEST_DEADLINE_SECONDS (60s) + network response buffer.
 export const CHAT_REQUEST_TIMEOUT_MS = 75000;
+// Coordinated with backend SUMMARY_REQUEST_DEADLINE_SECONDS (90s) + response buffer.
+export const SUMMARY_REQUEST_TIMEOUT_MS = 105000;
 
 export const healthApi = {
   check: (probeDb = false) =>
@@ -33,8 +35,11 @@ export const documentsApi = {
     apiClient.post(`/documents/${documentId}/index`, null, {
       params: { force_reindex: forceReindex },
     }),
-  summarize: (documentId, payload) =>
-    apiClient.post(`/documents/${documentId}/summary`, payload),
+  summarize: (documentId, payload, config = {}) =>
+    apiClient.post(`/documents/${documentId}/summary`, payload, {
+      timeout: SUMMARY_REQUEST_TIMEOUT_MS,
+      ...config,
+    }),
   insights: (documentId, payload) =>
     apiClient.post(`/documents/${documentId}/insights`, payload),
   suggestedQuestions: (documentId, payload) =>

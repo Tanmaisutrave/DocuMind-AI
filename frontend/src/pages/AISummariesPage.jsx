@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -21,6 +21,11 @@ import LoadingIndicator from "../components/LoadingIndicator";
 import { PdfThumbnail } from "../components/DocumentCard";
 import { documentsApi } from "../api/endpoints";
 import { mapApiDocumentToUi } from "../utils/documentMapper";
+import {
+  createSummaryRequestTracker,
+  formatSummaryErrorMessage,
+  mergeSummaryResult,
+} from "../utils/summaryState";
 
 const SUMMARY_TYPES = [
   { id: "brief", label: "Brief (100–150 words)" },
@@ -52,6 +57,11 @@ export default function AISummariesPage() {
 
   const [loadingAction, setLoadingAction] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [lastFailedRetry, setLastFailedRetry] = useState(null);
+  const summaryTrackerRef = useRef(null);
+  if (summaryTrackerRef.current === null) {
+    summaryTrackerRef.current = createSummaryRequestTracker();
+  }
 
   const fetchDocuments = useCallback(async () => {
     setLoadingDocs(true);
@@ -82,6 +92,9 @@ export default function AISummariesPage() {
 
   useEffect(() => {
     fetchDocuments();
+    return () => {
+      summaryTrackerRef.current?.cancelActive();
+    };
   }, [fetchDocuments]);
 
   const activeDoc = useMemo(
@@ -96,21 +109,40 @@ export default function AISummariesPage() {
 
   const handleGenerateSummary = async (regenerate = false) => {
     if (!activeDoc || loadingAction) return;
+    const targetDocId = activeDoc.id;
+    const targetType = summaryType;
+    const targetKey = `${targetDocId}:${targetType}`;
+    const started = summaryTrackerRef.current.begin(targetKey);
+    if (!started.started) return;
+
     setLoadingAction(true);
     setErrorMsg("");
+    setLastFailedRetry(null);
     try {
-      const { data } = await documentsApi.summarize(activeDoc.id, {
-        summary_type: summaryType,
-        regenerate,
-      });
-      setSummariesByKey((prev) => ({
-        ...prev,
-        [`${activeDoc.id}:${summaryType}`]: data,
-      }));
+      const { data } = await documentsApi.summarize(
+        targetDocId,
+        {
+          summary_type: targetType,
+          regenerate,
+        },
+        { signal: started.signal }
+      );
+      if (!summaryTrackerRef.current.isCurrent(started.epoch, targetKey)) {
+        return;
+      }
+      setSummariesByKey((prev) =>
+        mergeSummaryResult(prev, targetDocId, targetType, data)
+      );
     } catch (err) {
-      setErrorMsg(err?.message || "Failed to generate document summary.");
+      if (err?.isCanceled || !summaryTrackerRef.current.isCurrent(started.epoch, targetKey)) {
+        return;
+      }
+      setErrorMsg(formatSummaryErrorMessage(err));
+      setLastFailedRetry({ kind: "summary", regenerate });
     } finally {
-      setLoadingAction(false);
+      if (summaryTrackerRef.current.finish(started.epoch)) {
+        setLoadingAction(false);
+      }
     }
   };
 
@@ -250,10 +282,23 @@ export default function AISummariesPage() {
       {errorMsg && (
         <div
           role="alert"
-          className="mt-4 flex items-start gap-2 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-300"
+          className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-300"
         >
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{errorMsg}</span>
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{errorMsg}</span>
+          </div>
+          {lastFailedRetry?.kind === "summary" && activeDoc && (
+            <button
+              type="button"
+              disabled={loadingAction}
+              onClick={() => handleGenerateSummary(Boolean(lastFailedRetry.regenerate))}
+              className="inline-flex items-center gap-1.5 rounded-full border border-red-400/60 bg-white px-3 py-1 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:bg-red-950/60 dark:text-red-200"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              Retry Summary
+            </button>
+          )}
         </div>
       )}
 
@@ -285,6 +330,9 @@ export default function AISummariesPage() {
               id="summary-doc-select"
               value={selectedDocId}
               onChange={(e) => {
+                summaryTrackerRef.current?.cancelActive();
+                setLoadingAction(false);
+                setLastFailedRetry(null);
                 setSelectedDocId(e.target.value);
                 setErrorMsg("");
               }}
@@ -369,8 +417,12 @@ export default function AISummariesPage() {
                       <button
                         key={type.id}
                         type="button"
-                        onClick={() => setSummaryType(type.id)}
-                        className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        disabled={loadingAction}
+                        onClick={() => {
+                          setSummaryType(type.id);
+                          setLastFailedRetry(null);
+                        }}
+                        className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-60 ${
                           summaryType === type.id
                             ? "border-[#164E3D] bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]"
                             : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

@@ -140,6 +140,13 @@ class Settings(BaseSettings):
     RAG_MAX_CONTEXT_CHARS: int = Field(default=10000, ge=1000, le=100000)
     RAG_REQUEST_DEADLINE_SECONDS: float = Field(default=60.0, ge=15.0, le=180.0)
 
+    # Whole-document summarization configuration
+    SUMMARY_REQUEST_DEADLINE_SECONDS: float = Field(default=90.0, ge=15.0, le=300.0)
+    SUMMARY_PER_CALL_TIMEOUT_SECONDS: float = Field(default=28.0, ge=5.0, le=120.0)
+    SUMMARY_MAX_RETRY_ATTEMPTS: int = Field(default=2, ge=1, le=4)
+    SUMMARY_BATCH_CHAR_LIMIT: int = Field(default=9000, ge=500, le=24000)
+    SUMMARY_REDUCE_CHAR_LIMIT: int = Field(default=8000, ge=500, le=24000)
+
     @property
     def upload_root_path(self) -> Path:
         """Resolve a persistent upload root path anchored inside the backend directory."""
