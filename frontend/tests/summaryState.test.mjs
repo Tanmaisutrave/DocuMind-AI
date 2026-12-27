@@ -58,6 +58,22 @@ test("18. Frontend summary error formatting preserves prior summary and handles 
     formatSummaryErrorMessage({ status: 502, code: "invalid_ai_response" }),
     /invalid|incomplete/i
   );
+  assert.match(
+    formatSummaryErrorMessage({ status: 503, code: "chat_upstream_unavailable" }),
+    /temporarily unavailable/i
+  );
+  assert.match(
+    formatSummaryErrorMessage({ status: 502, code: "chat_upstream_bad_gateway" }),
+    /temporarily unavailable/i
+  );
+  assert.match(
+    formatSummaryErrorMessage({
+      status: 429,
+      code: "chat_daily_quota_exceeded",
+      details: { quota_scope: "RPD", retry_after_seconds: null, reset_at: null },
+    }),
+    /^Gemini's daily request quota has been reached\. Please try again after the quota resets\.$/
+  );
   assert.equal(
     formatSummaryErrorMessage({
       status: 503,

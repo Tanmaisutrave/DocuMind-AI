@@ -12,15 +12,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pymongo.asynchronous.database import AsyncDatabase
 from starlette.concurrency import run_in_threadpool
-from tenacity import (
-    RetryCallState,
-    Retrying,
-    retry_if_exception,
-    stop_after_attempt,
-    wait_exponential,
-)
-import tenacity.nap
-from tenacity.stop import stop_base
 
 from app.core.config import settings
 from app.core.diagnostics import get_request_id
@@ -30,19 +21,12 @@ from app.services.document_service import (
     DocumentRecord,
     get_document_with_pages,
 )
-from app.services.embedding_service import (
-    GoogleDirectedRetryWait,
-    _StopWhenDeadlineInsufficient,
-    _exception_chain_has_timeout,
-    _is_transient_api_error,
-)
 from app.services.rag_service import (
     ChatModelClient,
     _classify_chat_error,
     _extract_raw_content,
-    _extract_safe_token_counts,
-    _map_chat_error_and_diag,
     create_gemini_chat_client,
+    run_gemini_call_with_retry,
 )
 
 logger = logging.getLogger(__name__)
@@ -200,7 +184,7 @@ def _invoke_with_retry(
     batch_count: int | None = None,
     model_name: str | None = None,
 ) -> Any:
-    """Execute a Gemini JSON request with optional shared deadline and safe diagnostics."""
+    """Execute a Gemini JSON request through the shared deadline-aware retry runner."""
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=human_prompt),
@@ -210,138 +194,42 @@ def _invoke_with_retry(
         or getattr(client, "model", None)
         or settings.GEMINI_CHAT_MODEL
     )
-    req_id = get_request_id()
     resolved_max_attempts = max(
         1,
         int(max_attempts if max_attempts is not None else (2 if deadline_at is not None else 4)),
     )
-    attempt_counter = 0
-    last_attempt_duration_s = 0.0
-
-    def _invoke_attempt() -> Any:
-        nonlocal attempt_counter, last_attempt_duration_s
-        attempt_counter += 1
-        remaining_before = (
-            (deadline_at - time.monotonic()) if deadline_at is not None else None
-        )
-        effective_timeout: float | None = None
-        if remaining_before is not None:
-            if remaining_before <= 2.0:
-                raise TimeoutError("Summary deadline exhausted before Gemini attempt.")
-            configured_call_timeout = float(
-                per_call_timeout_seconds
-                if per_call_timeout_seconds is not None
-                else settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS
-            )
-            effective_timeout = max(
-                4.0,
-                min(configured_call_timeout, remaining_before - 1.0),
-            )
-        elif per_call_timeout_seconds is not None:
-            effective_timeout = float(per_call_timeout_seconds)
-
-        started = time.monotonic()
-        try:
-            if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
-                result = client.invoke(messages, timeout=effective_timeout)
-            else:
-                result = client.invoke(messages)
-        except Exception as exc:
-            attempt_s = time.monotonic() - started
-            last_attempt_duration_s = attempt_s
-            remaining_after = (
-                (deadline_at - time.monotonic()) if deadline_at is not None else None
-            )
-            mapped_exc, diag = _map_chat_error_and_diag(
-                exc,
-                context={"model": resolved_model, "operation": operation},
-            )
-            logger.info(
-                "gemini_intelligence_attempt_failed request_id=%s stage=%s operation=%s "
-                "batch=%s/%s attempt=%s model=%s effective_timeout_s=%s "
-                "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
-                "http_status=%s rpc_status=%s error_category=%s app_code=%s",
-                req_id,
-                stage,
-                operation,
-                batch_index if batch_index is not None else "-",
-                batch_count if batch_count is not None else "-",
-                attempt_counter,
-                resolved_model,
-                f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
-                f"{remaining_after:.2f}" if remaining_after is not None else "none",
-                attempt_s * 1000.0,
-                type(exc).__name__,
-                diag["http_status"] if diag["http_status"] is not None else "unknown",
-                diag["rpc_status"] or "unknown",
-                diag.get("error_category", "unknown"),
-                mapped_exc.code,
-            )
-            raise
-
-        attempt_s = time.monotonic() - started
-        last_attempt_duration_s = attempt_s
-        remaining_after = (
-            (deadline_at - time.monotonic()) if deadline_at is not None else None
-        )
-        in_tok, out_tok, _reason = _extract_safe_token_counts(result)
-        logger.info(
-            "gemini_intelligence_attempt_succeeded request_id=%s stage=%s operation=%s "
-            "batch=%s/%s attempt=%s model=%s effective_timeout_s=%s "
-            "remaining_deadline_s=%s duration_ms=%.1f input_tokens=%s output_tokens=%s",
-            req_id,
-            stage,
-            operation,
-            batch_index if batch_index is not None else "-",
-            batch_count if batch_count is not None else "-",
-            attempt_counter,
-            resolved_model,
-            f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
-            f"{remaining_after:.2f}" if remaining_after is not None else "none",
-            attempt_s * 1000.0,
-            in_tok if in_tok is not None else "unknown",
-            out_tok if out_tok is not None else "unknown",
-        )
-        return result
-
-    if deadline_at is None:
-        retrying = Retrying(
-            retry=retry_if_exception(_is_transient_api_error),
-            stop=stop_after_attempt(resolved_max_attempts),
-            wait=wait_exponential(multiplier=1, min=1, max=8),
-            sleep=tenacity.nap.sleep,
-            reraise=True,
-        )
-        return retrying(_invoke_attempt)
-
-    wait_strategy = GoogleDirectedRetryWait(max_wait_seconds=10.0)
-
-    class _StopIntelligenceOnSlowTimeout(stop_base):
-        def __call__(self, retry_state: RetryCallState) -> bool:
-            exc = retry_state.outcome.exception() if retry_state.outcome else None
-            remaining = deadline_at - time.monotonic()
-            if exc is not None and _exception_chain_has_timeout(exc):
-                if last_attempt_duration_s >= 10.0 or remaining < 15.0:
-                    return True
-            return False
-
-    stop_strategy = (
-        stop_after_attempt(resolved_max_attempts)
-        | _StopIntelligenceOnSlowTimeout()
-        | _StopWhenDeadlineInsufficient(
-            deadline_at=deadline_at,
-            wait_strategy=wait_strategy,
-            min_call_budget_seconds=6.0,
+    configured_timeout = (
+        float(per_call_timeout_seconds)
+        if per_call_timeout_seconds is not None
+        else (
+            settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS
+            if deadline_at is not None
+            else None
         )
     )
-    retrying = Retrying(
-        retry=retry_if_exception(_is_transient_api_error),
-        stop=stop_strategy,
-        wait=wait_strategy,
-        sleep=tenacity.nap.sleep,
-        reraise=True,
+
+    def _call_once(effective_timeout: float | None) -> Any:
+        if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
+            return client.invoke(messages, timeout=effective_timeout)
+        return client.invoke(messages)
+
+    return run_gemini_call_with_retry(
+        invoke_fn=_call_once,
+        model_name=resolved_model,
+        stage=stage,
+        operation=operation,
+        max_attempts=resolved_max_attempts,
+        deadline_at=deadline_at,
+        per_call_timeout_seconds=configured_timeout,
+        min_call_timeout_seconds=4.0,
+        min_retry_call_budget_seconds=6.0,
+        slow_timeout_threshold_seconds=10.0,
+        slow_timeout_min_remaining_seconds=15.0,
+        max_retry_wait_seconds=10.0,
+        batch_index=batch_index,
+        batch_count=batch_count,
+        attempt_log_prefix="gemini_intelligence",
     )
-    return retrying(_invoke_attempt)
 
 
 def invoke_gemini_json(

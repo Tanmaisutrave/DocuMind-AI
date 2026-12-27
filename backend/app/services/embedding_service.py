@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import logging
@@ -38,6 +38,25 @@ _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._:/+-]")
 _DURATION_SECONDS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s?\s*$", re.IGNORECASE)
 _MAX_DIAGNOSTIC_TOKEN_LEN = 160
 _PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_PERMANENT_RPC_STATUSES = frozenset(
+    {
+        "INVALID_ARGUMENT",
+        "UNAUTHENTICATED",
+        "PERMISSION_DENIED",
+        "NOT_FOUND",
+        "FAILED_PRECONDITION",
+    }
+)
+_TRANSIENT_RPC_STATUSES = frozenset(
+    {
+        "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE",
+        "DEADLINE_EXCEEDED",
+        "INTERNAL",
+        "ABORTED",
+    }
+)
 _QUERY_CACHE_MAX_SIZE = 128
 _QUERY_CACHE_TTL_SECONDS = 300.0
 
@@ -157,6 +176,20 @@ class GoogleDirectedRetryWait(wait_base):
         )
         return max(1.0, float(configured))
 
+    def resolve_provider_delay_seconds(self, retry_state: RetryCallState) -> float | None:
+        """Return unclipped explicit provider delay seconds if Google supplied one."""
+        exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
+        if exc is None:
+            return None
+        diag = extract_safe_embedding_diagnostics(exc)
+        google_delay = _parse_retry_delay_seconds(diag.get("retry_delay"))
+        if google_delay is not None and google_delay > 0.0:
+            return google_delay
+        retry_after_secs = diag.get("retry_after_seconds")
+        if isinstance(retry_after_secs, (int, float)) and retry_after_secs > 0.0:
+            return float(retry_after_secs)
+        return None
+
     def resolve_wait_with_source(self, retry_state: RetryCallState) -> tuple[float, str]:
         """Compute bounded retry sleep duration and its decision source."""
         max_wait = self.get_max_wait_seconds()
@@ -225,25 +258,120 @@ class _StopWhenDeadlineInsufficient(stop_base):
     def __call__(self, retry_state: RetryCallState) -> bool:
         remaining = self._deadline_at - time.monotonic()
         wait_seconds, _source = self._wait_strategy.resolve_wait_with_source(retry_state)
-        return (wait_seconds + self._min_call_budget) >= remaining
+        provider_delay = self._wait_strategy.resolve_provider_delay_seconds(retry_state)
+        required_wait = max(wait_seconds, provider_delay or 0.0)
+        return (required_wait + self._min_call_budget) >= remaining
+
+
+def _extract_node_http_and_rpc_status(node: BaseException) -> tuple[int | None, str | None]:
+    """Read structured HTTP status code and RPC status from an SDK/HTTP exception node."""
+    http_code: int | None = None
+    rpc_status: str | None = None
+
+    raw_code = getattr(node, "code", None)
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        http_code = raw_code
+    if http_code is None:
+        raw_status_code = getattr(node, "status_code", None)
+        if isinstance(raw_status_code, int) and not isinstance(raw_status_code, bool):
+            http_code = raw_status_code
+    if http_code is None:
+        resp_code = getattr(getattr(node, "response", None), "status_code", None)
+        if isinstance(resp_code, int) and not isinstance(resp_code, bool):
+            http_code = resp_code
+
+    raw_status = getattr(node, "status", None)
+    if isinstance(raw_status, str) and raw_status.strip():
+        rpc_status = _sanitize_meta_token(raw_status, max_len=64)
+
+    details_obj = getattr(node, "details", None)
+    if isinstance(details_obj, dict):
+        error_block = details_obj.get("error")
+        error_dict = error_block if isinstance(error_block, dict) else details_obj
+        if http_code is None:
+            err_code = error_dict.get("code")
+            if isinstance(err_code, int) and not isinstance(err_code, bool):
+                http_code = err_code
+        if rpc_status is None:
+            rpc_status = _sanitize_meta_token(error_dict.get("status"), max_len=64)
+
+    return http_code, rpc_status
+
+
+def is_daily_quota_exhausted(
+    exc_or_diag: BaseException | dict[str, Any],
+) -> bool:
+    """Return True only when verified metadata proves a daily request quota (RPD) limit."""
+    diag = (
+        exc_or_diag
+        if isinstance(exc_or_diag, dict)
+        else extract_safe_embedding_diagnostics(exc_or_diag)
+    )
+    http_code = diag.get("http_status")
+    rpc_status = str(diag.get("rpc_status") or "").upper()
+    is_429_or_exhausted = (
+        http_code == status.HTTP_429_TOO_MANY_REQUESTS
+        or rpc_status == "RESOURCE_EXHAUSTED"
+    )
+    return is_429_or_exhausted and diag.get("quota_scope") == "RPD"
+
+
+def build_daily_quota_error_details(diag: dict[str, Any]) -> dict[str, Any]:
+    """Build strictly sanitized daily-quota reset metadata without inventing values."""
+    retry_after_secs = diag.get("provider_retry_seconds")
+    if isinstance(retry_after_secs, (int, float)) and math.isfinite(retry_after_secs) and retry_after_secs > 0:
+        clean_seconds: int | float | None = (
+            int(retry_after_secs)
+            if float(retry_after_secs).is_integer()
+            else round(float(retry_after_secs), 2)
+        )
+    else:
+        clean_seconds = None
+
+    reset_at = diag.get("reset_at")
+    return {
+        "quota_scope": "RPD",
+        "model": diag.get("model") or "unknown",
+        "retry_after_seconds": clean_seconds,
+        "reset_at": reset_at if isinstance(reset_at, str) and reset_at else None,
+    }
 
 
 def _is_transient_api_error(exc: BaseException) -> bool:
-    """Detect rate-limit (429 / quota) or transient network/server errors worth retrying."""
-    # Never retry permanent HTTP client failures detected via SDK exception codes
+    """Detect transient upstream/network/rate-limit errors using SDK attributes first."""
+    if is_daily_quota_exhausted(exc):
+        return False
+
     current: BaseException | None = exc
     seen: set[int] = set()
     has_transport_failure = False
+    found_structured_transient = False
+
     while current is not None and id(current) not in seen and len(seen) < 10:
         seen.add(id(current))
-        code = getattr(current, "code", None)
-        if isinstance(code, int) and code in _PERMANENT_HTTP_STATUS_CODES:
+        http_code, rpc_status = _extract_node_http_and_rpc_status(current)
+        rpc_upper = (rpc_status or "").upper()
+
+        # Permanent client/auth/invalid-request errors must never retry.
+        if (http_code is not None and http_code in _PERMANENT_HTTP_STATUS_CODES) or (
+            rpc_upper in _PERMANENT_RPC_STATUSES
+        ):
             return False
-        if isinstance(current, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError)):
+
+        if (http_code is not None and http_code in _TRANSIENT_HTTP_STATUS_CODES) or (
+            rpc_upper in _TRANSIENT_RPC_STATUSES
+        ):
+            found_structured_transient = True
+
+        if isinstance(
+            current,
+            (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError),
+        ):
             has_transport_failure = True
+
         current = current.__cause__ if current.__cause__ is not None else current.__context__
 
-    if has_transport_failure:
+    if found_structured_transient or has_transport_failure:
         return True
 
     text = str(exc).lower()
@@ -252,10 +380,12 @@ def _is_transient_api_error(exc: BaseException) -> bool:
         "401",
         "403",
         "404",
+        "422",
         "permission_denied",
         "api key not valid",
         "invalid_argument",
         "unauthenticated",
+        "failed_precondition",
     )
     if any(marker in text for marker in permanent_markers):
         return False
@@ -266,6 +396,9 @@ def _is_transient_api_error(exc: BaseException) -> bool:
         "resource_exhausted",
         "quota",
         "temporarily unavailable",
+        "unavailable",
+        "high demand",
+        "bad gateway",
         "503",
         "502",
         "500",
@@ -294,22 +427,29 @@ def _sanitize_meta_token(value: Any, max_len: int = _MAX_DIAGNOSTIC_TOKEN_LEN) -
     return sanitized[:max_len]
 
 
-def _parse_retry_after_raw(retry_after_raw: str) -> float | None:
-    """Parse HTTP Retry-After header value (seconds or HTTP-date) into non-negative seconds."""
+def _parse_retry_after_raw(retry_after_raw: str) -> tuple[float | None, str | None]:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) into (seconds, ISO UTC reset_at)."""
     if not retry_after_raw:
-        return None
+        return None, None
     match = _DURATION_SECONDS_RE.match(retry_after_raw)
     if match:
         seconds = float(match.group(1))
-        return seconds if math.isfinite(seconds) and seconds >= 0.0 else None
+        if math.isfinite(seconds) and seconds >= 0.0:
+            reset_iso = (
+                datetime.now(timezone.utc) + timedelta(seconds=seconds)
+            ).isoformat()
+            return seconds, reset_iso
+        return None, None
     try:
         parsed_dt = parsedate_to_datetime(retry_after_raw)
     except (TypeError, ValueError, IndexError):
-        return None
+        return None, None
     if parsed_dt.tzinfo is None:
         parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
-    delta = (parsed_dt - datetime.now(timezone.utc)).total_seconds()
-    return max(0.0, delta) if math.isfinite(delta) else None
+    utc_dt = parsed_dt.astimezone(timezone.utc)
+    delta = (utc_dt - datetime.now(timezone.utc)).total_seconds()
+    seconds = max(0.0, delta) if math.isfinite(delta) else None
+    return seconds, utc_dt.isoformat()
 
 
 def _parse_retry_delay_seconds(raw_value: Any) -> float | None:
@@ -328,11 +468,13 @@ def _parse_retry_delay_seconds(raw_value: Any) -> float | None:
     return seconds if math.isfinite(seconds) and seconds >= 0.0 else None
 
 
-def _extract_retry_after_seconds(response: Any) -> tuple[str | None, float | None]:
-    """Read only the Retry-After header case-insensitively and parse into sanitized token + seconds."""
+def _extract_retry_after_metadata(
+    response: Any,
+) -> tuple[str | None, float | None, str | None]:
+    """Read Retry-After header case-insensitively into (sanitized_token, seconds, reset_at_iso)."""
     headers = getattr(response, "headers", None)
     if headers is None:
-        return None, None
+        return None, None, None
     try:
         raw = headers.get("retry-after")
         if raw is None and hasattr(headers, "items"):
@@ -341,13 +483,14 @@ def _extract_retry_after_seconds(response: Any) -> tuple[str | None, float | Non
                     raw = val
                     break
         if raw is None:
-            return None, None
+            return None, None, None
         raw_str = str(raw).strip()
         if not raw_str:
-            return None, None
-        return _sanitize_meta_token(raw_str, max_len=64), _parse_retry_after_raw(raw_str)
+            return None, None, None
+        secs, reset_iso = _parse_retry_after_raw(raw_str)
+        return _sanitize_meta_token(raw_str, max_len=64), secs, reset_iso
     except Exception:
-        return None, None
+        return None, None, None
 
 
 def _classify_quota_scope(
@@ -390,20 +533,6 @@ def extract_safe_embedding_diagnostics(
     """
     chain_classes: list[str] = []
     seen_ids: set[int] = set()
-    google_err: BaseException | None = None
-
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen_ids and len(chain_classes) < 10:
-        seen_ids.add(id(current))
-        chain_classes.append(type(current).__name__)
-        if google_err is None and (
-            isinstance(current, GoogleAPIError)
-            or hasattr(current, "details")
-            or (hasattr(current, "code") and hasattr(current, "status"))
-        ):
-            google_err = current
-        current = current.__cause__ if current.__cause__ is not None else current.__context__
-
     http_status: int | None = None
     rpc_status: str | None = None
     quota_metrics: list[str] = []
@@ -411,33 +540,32 @@ def extract_safe_embedding_diagnostics(
     retry_delay: str | None = None
     retry_after: str | None = None
     retry_after_seconds: float | None = None
+    retry_after_reset_at: str | None = None
 
-    if google_err is not None:
-        raw_code = getattr(google_err, "code", None)
-        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
-            http_status = raw_code
-        else:
-            resp_code = getattr(getattr(google_err, "response", None), "status_code", None)
-            if isinstance(resp_code, int) and not isinstance(resp_code, bool):
-                http_status = resp_code
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen_ids and len(chain_classes) < 10:
+        seen_ids.add(id(current))
+        chain_classes.append(type(current).__name__)
 
-        rpc_status = _sanitize_meta_token(getattr(google_err, "status", None), max_len=64)
-        retry_after, retry_after_seconds = _extract_retry_after_seconds(
-            getattr(google_err, "response", None)
-        )
+        node_code, node_rpc = _extract_node_http_and_rpc_status(current)
+        if http_status is None and node_code is not None:
+            http_status = node_code
+        if rpc_status is None and node_rpc is not None:
+            rpc_status = node_rpc
 
-        details_obj = getattr(google_err, "details", None)
+        if retry_after is None:
+            ra_tok, ra_secs, ra_reset = _extract_retry_after_metadata(
+                getattr(current, "response", None)
+            )
+            if ra_tok is not None:
+                retry_after = ra_tok
+                retry_after_seconds = ra_secs
+                retry_after_reset_at = ra_reset
+
+        details_obj = getattr(current, "details", None)
         if isinstance(details_obj, dict):
             error_block = details_obj.get("error")
             error_dict = error_block if isinstance(error_block, dict) else details_obj
-
-            if http_status is None:
-                err_code = error_dict.get("code")
-                if isinstance(err_code, int) and not isinstance(err_code, bool):
-                    http_status = err_code
-            if rpc_status is None:
-                rpc_status = _sanitize_meta_token(error_dict.get("status"), max_len=64)
-
             detail_entries = error_dict.get("details")
             if isinstance(detail_entries, list):
                 for entry in detail_entries[:20]:
@@ -457,6 +585,22 @@ def extract_safe_embedding_diagnostics(
                             if qid and qid not in quota_ids:
                                 quota_ids.append(qid)
 
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+
+    provider_retry_seconds: float | None = None
+    reset_at: str | None = None
+    google_delay_secs = _parse_retry_delay_seconds(retry_delay)
+    if google_delay_secs is not None and google_delay_secs > 0.0:
+        provider_retry_seconds = google_delay_secs
+        reset_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=google_delay_secs)
+        ).isoformat()
+    elif isinstance(retry_after_seconds, (int, float)) and retry_after_seconds > 0.0:
+        provider_retry_seconds = float(retry_after_seconds)
+        reset_at = retry_after_reset_at
+    elif retry_after_reset_at is not None:
+        reset_at = retry_after_reset_at
+
     ctx = context or {}
     return {
         "operation": _sanitize_meta_token(ctx.get("operation"), max_len=32) or "unknown",
@@ -469,6 +613,8 @@ def extract_safe_embedding_diagnostics(
         "retry_delay": retry_delay,
         "retry_after": retry_after,
         "retry_after_seconds": retry_after_seconds,
+        "provider_retry_seconds": provider_retry_seconds,
+        "reset_at": reset_at,
         "exception_chain": "->".join(chain_classes) if chain_classes else type(exc).__name__,
         "batch_index": ctx.get("batch_index"),
         "batch_count": ctx.get("batch_count"),
@@ -494,11 +640,19 @@ def _classify_embedding_error(
         or "resource_exhausted" in msg
         or "quota" in msg
     ):
-        classified = AppException(
-            message="Gemini embedding API rate limit or quota exceeded. Please retry shortly.",
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            code="embedding_rate_limited",
-        )
+        if is_daily_quota_exhausted(diag):
+            classified = AppException(
+                message="Gemini's daily request quota has been reached. Please try again after the quota resets.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="embedding_daily_quota_exceeded",
+                details=build_daily_quota_error_details(diag),
+            )
+        else:
+            classified = AppException(
+                message="Gemini embedding API rate limit or quota exceeded. Please retry shortly.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="embedding_rate_limited",
+            )
     elif (
         http_code in (401, 403)
         or rpc_status in ("UNAUTHENTICATED", "PERMISSION_DENIED")

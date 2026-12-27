@@ -1,6 +1,8 @@
 """FastAPI application entry point for DocuMind AI."""
 
 from contextlib import asynccontextmanager
+import logging
+import sys
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request
@@ -28,8 +30,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await shutdown_mongo(app)
 
 
+def _configure_app_logging() -> None:
+    """Ensure app.* INFO diagnostics emit cleanly under Uvicorn without altering pytest caplog."""
+    app_logger = logging.getLogger("app")
+    if app_logger.level == logging.NOTSET:
+        app_logger.setLevel(logging.INFO)
+    root_logger = logging.getLogger()
+    if (
+        not app_logger.handlers
+        and not root_logger.handlers
+        and "pytest" not in sys.modules
+    ):
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s - %(message)s"))
+        app_logger.addHandler(handler)
+        app_logger.propagate = False
+
+
 def create_application(cfg: Settings | None = None) -> FastAPI:
     """Build and configure the FastAPI application instance."""
+    _configure_app_logging()
     active_cfg = cfg or settings
     disable_api_docs = active_cfg.ENVIRONMENT == "production" and not active_cfg.DEBUG
 

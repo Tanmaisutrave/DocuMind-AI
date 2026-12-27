@@ -21,6 +21,7 @@ import LoadingIndicator from "../components/LoadingIndicator";
 import { PdfThumbnail } from "../components/DocumentCard";
 import { documentsApi } from "../api/endpoints";
 import { mapApiDocumentToUi } from "../utils/documentMapper";
+import { isDailyQuotaError } from "../utils/chatSubmitState";
 import {
   createSummaryRequestTracker,
   formatSummaryErrorMessage,
@@ -138,7 +139,7 @@ export default function AISummariesPage() {
         return;
       }
       setErrorMsg(formatSummaryErrorMessage(err));
-      setLastFailedRetry({ kind: "summary", regenerate });
+      setLastFailedRetry(isDailyQuotaError(err) ? null : { kind: "summary", regenerate });
     } finally {
       if (summaryTrackerRef.current.finish(started.epoch)) {
         setLoadingAction(false);

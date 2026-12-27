@@ -1,3 +1,5 @@
+import { formatDailyQuotaMessage } from "./chatSubmitState.js";
+
 /**
  * Pure request-tracking and error-formatting helpers for AI Document Summaries.
  * Shared between AISummariesPage.jsx and offline unit tests.
@@ -78,10 +80,27 @@ export function formatSummaryErrorMessage(err) {
       "Document summary generation timed out before completion. Please retry or try a Brief summary."
     );
   }
+  if (
+    err.code === "chat_daily_quota_exceeded" ||
+    err.code === "embedding_daily_quota_exceeded" ||
+    err.details?.quota_scope === "RPD"
+  ) {
+    return formatDailyQuotaMessage(err);
+  }
   if (err.code === "chat_rate_limited" || err.status === 429) {
     return (
       err.message ||
       "Gemini API rate limit exceeded. Wait a moment and retry summary generation."
+    );
+  }
+  if (
+    err.code === "chat_upstream_unavailable" ||
+    err.code === "chat_upstream_bad_gateway" ||
+    err.code === "chat_network_error"
+  ) {
+    return (
+      err.message ||
+      "Gemini AI is temporarily unavailable due to high upstream demand. Please retry shortly."
     );
   }
   if (

@@ -98,6 +98,7 @@ apiClient.interceptors.response.use(
       isCanceled: false,
       isTimeout,
       message,
+      details: error?.response?.data?.error?.details ?? null,
       raw: error,
     });
   }

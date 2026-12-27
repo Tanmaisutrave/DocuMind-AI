@@ -10,6 +10,7 @@ import {
   buildOptimisticUserMessage,
   createSubmissionLock,
   formatChatErrorMessage,
+  isDailyQuotaError,
   revertCanceledChatTurn,
 } from "../src/utils/chatSubmitState.js";
 
@@ -48,6 +49,48 @@ test("13. Frontend chat error handling preserves user message and never shows fa
     formatChatErrorMessage({ code: "embedding_model_mismatch", status: 409 }),
     /does not match|mismatch/i
   );
+  assert.match(
+    formatChatErrorMessage({
+      code: "chat_upstream_unavailable",
+      status: 503,
+      message: "Gemini AI is temporarily unavailable due to high upstream demand.",
+    }),
+    /temporarily unavailable/i
+  );
+  assert.match(
+    formatChatErrorMessage({ code: "chat_upstream_bad_gateway", status: 502 }),
+    /unavailable|demand|gateway/i
+  );
+
+  // Daily quota (RPD) displays clear message + optional accurate reset time without inventing one
+  const rpdWithReset = formatChatErrorMessage({
+    code: "chat_daily_quota_exceeded",
+    status: 429,
+    details: {
+      quota_scope: "RPD",
+      retry_after_seconds: 60482,
+      reset_at: "2026-12-28T08:00:00+00:00",
+    },
+  });
+  assert.match(
+    rpdWithReset,
+    /^Gemini's daily request quota has been reached\. Please try again after the quota resets\./
+  );
+  assert.match(rpdWithReset, /2026-12-28 08:00 UTC/);
+  assert.match(rpdWithReset, /16h 49m|16h 48m/);
+
+  const rpdNoTimestamp = formatChatErrorMessage({
+    code: "chat_daily_quota_exceeded",
+    status: 429,
+    details: { quota_scope: "RPD", retry_after_seconds: null, reset_at: null },
+  });
+  assert.equal(
+    rpdNoTimestamp,
+    "Gemini's daily request quota has been reached. Please try again after the quota resets."
+  );
+
+  assert.equal(isDailyQuotaError({ code: "chat_daily_quota_exceeded" }), true);
+  assert.equal(isDailyQuotaError({ code: "chat_rate_limited" }), false);
 });
 
 test("14. Loading state, abort revert, and successful turn replacement work cleanly", () => {

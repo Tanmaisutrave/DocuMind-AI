@@ -37,6 +37,7 @@ import {
   buildOptimisticUserMessage,
   createSubmissionLock,
   formatChatErrorMessage,
+  isDailyQuotaError,
   revertCanceledChatTurn,
 } from "../utils/chatSubmitState";
 
@@ -476,7 +477,7 @@ export default function AIChatWorkspacePage() {
         minute: "2-digit",
       });
       setChatError(errorMessage);
-      setLastFailedQuestion(trimmedQuestion);
+      setLastFailedQuestion(isDailyQuotaError(err) ? "" : trimmedQuestion);
       setMessages((prev) =>
         applyFailedChatTurn(prev, optimisticUserId, errorMessage, errTime)
       );

@@ -69,6 +69,60 @@ export function revertCanceledChatTurn(messages, optimisticUserId) {
   return messages.filter((m) => m.id !== optimisticUserId);
 }
 
+function _formatResetDuration(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "";
+  }
+  const rounded = Math.ceil(seconds);
+  if (rounded < 60) {
+    return `${rounded}s`;
+  }
+  const totalMinutes = Math.ceil(rounded / 60);
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+export function isDailyQuotaError(err) {
+  return Boolean(
+    err &&
+      (err.code === "chat_daily_quota_exceeded" ||
+        err.code === "embedding_daily_quota_exceeded" ||
+        err.details?.quota_scope === "RPD")
+  );
+}
+
+export function formatDailyQuotaMessage(err) {
+  const base =
+    "Gemini's daily request quota has been reached. Please try again after the quota resets.";
+  const details = err?.details;
+  if (!details || typeof details !== "object") {
+    return base;
+  }
+
+  const rawResetAt = details.reset_at;
+  const parsedMs =
+    typeof rawResetAt === "string" && rawResetAt.trim()
+      ? Date.parse(rawResetAt)
+      : Number.NaN;
+  const hasValidResetAt = Number.isFinite(parsedMs);
+  const waitLabel = _formatResetDuration(details.retry_after_seconds);
+
+  if (hasValidResetAt) {
+    const formattedUtc = new Date(parsedMs).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+    return waitLabel
+      ? `${base} Estimated reset: ${formattedUtc} (in about ${waitLabel}).`
+      : `${base} Estimated reset: ${formattedUtc}.`;
+  }
+  if (waitLabel) {
+    return `${base} Retry window reported by provider: ~${waitLabel}.`;
+  }
+  return base;
+}
+
 export function formatChatErrorMessage(err) {
   if (!err) {
     return "Failed to generate an answer. Please try again.";
@@ -79,10 +133,27 @@ export function formatChatErrorMessage(err) {
       "The AI request timed out while waiting for a response. Please try again."
     );
   }
+  if (
+    err.code === "chat_daily_quota_exceeded" ||
+    err.code === "embedding_daily_quota_exceeded" ||
+    err.details?.quota_scope === "RPD"
+  ) {
+    return formatDailyQuotaMessage(err);
+  }
   if (err.code === "embedding_rate_limited" || err.code === "chat_rate_limited" || err.status === 429) {
     return (
       err.message ||
       "Gemini API rate limit reached. Wait a moment and retry your question."
+    );
+  }
+  if (
+    err.code === "chat_upstream_unavailable" ||
+    err.code === "chat_upstream_bad_gateway" ||
+    err.code === "chat_network_error"
+  ) {
+    return (
+      err.message ||
+      "Gemini AI is temporarily unavailable due to high upstream demand. Please retry in a moment."
     );
   }
   if (err.code === "embedding_auth_failed" || err.code === "chat_auth_failed") {

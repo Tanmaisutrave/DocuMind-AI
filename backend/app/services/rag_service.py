@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 from fastapi import status
 import httpx
@@ -34,7 +34,9 @@ from app.services.embedding_service import (
     _StopWhenDeadlineInsufficient,
     _exception_chain_has_timeout,
     _is_transient_api_error,
+    build_daily_quota_error_details,
     extract_safe_embedding_diagnostics,
+    is_daily_quota_exhausted,
 )
 from app.services.indexing_service import SearchResultItem, semantic_search_documents
 
@@ -149,31 +151,70 @@ def _map_chat_error_and_diag(
     if (
         http_code == status.HTTP_429_TOO_MANY_REQUESTS
         or rpc_status == "RESOURCE_EXHAUSTED"
-        or "429" in msg
-        or "rate limit" in msg
-        or "resource_exhausted" in msg
-        or "quota" in msg
-    ):
-        diag["error_category"] = "rate_limited"
-        classified = AppException(
-            message="Gemini chat API rate limit or quota exceeded. Please retry shortly.",
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            code="chat_rate_limited",
+        or (
+            http_code is None
+            and (
+                "429" in msg
+                or "rate limit" in msg
+                or "resource_exhausted" in msg
+                or "quota" in msg
+            )
         )
+    ):
+        if is_daily_quota_exhausted(diag):
+            diag["error_category"] = "daily_quota_exceeded"
+            classified = AppException(
+                message="Gemini's daily request quota has been reached. Please try again after the quota resets.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="chat_daily_quota_exceeded",
+                details=build_daily_quota_error_details(diag),
+            )
+        else:
+            diag["error_category"] = "rate_limited"
+            classified = AppException(
+                message="Gemini chat API rate limit or quota exceeded. Please retry shortly.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="chat_rate_limited",
+            )
     elif (
         http_code in (401, 403)
         or rpc_status in ("UNAUTHENTICATED", "PERMISSION_DENIED")
-        or "api key" in msg
-        or "401" in msg
-        or "403" in msg
-        or "permission_denied" in msg
-        or "unauthenticated" in msg
+        or (
+            http_code is None
+            and (
+                "api key" in msg
+                or "401" in msg
+                or "403" in msg
+                or "permission_denied" in msg
+                or "unauthenticated" in msg
+            )
+        )
     ):
         diag["error_category"] = "auth_failed"
         classified = AppException(
             message="Gemini API authentication failed. Verify GEMINI_API_KEY in backend/.env.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_auth_failed",
+        )
+    elif (
+        http_code in (400, 404, 422)
+        or rpc_status in ("INVALID_ARGUMENT", "NOT_FOUND", "FAILED_PRECONDITION")
+        or (
+            http_code is None
+            and (
+                "400" in msg
+                or "404" in msg
+                or "422" in msg
+                or "invalid_argument" in msg
+                or "failed_precondition" in msg
+            )
+        )
+    ):
+        diag["error_category"] = "invalid_request"
+        classified = AppException(
+            message="Gemini chat request rejected due to invalid configuration or model.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_invalid_request",
         )
     elif _exception_chain_has_timeout(exc):
         is_upstream_deadline = (
@@ -192,6 +233,31 @@ def _map_chat_error_and_diag(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             code="chat_timeout",
         )
+    elif (
+        http_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        or rpc_status == "UNAVAILABLE"
+        or (
+            http_code is None
+            and ("503" in msg or "unavailable" in msg or "high demand" in msg)
+        )
+    ):
+        diag["error_category"] = "upstream_unavailable"
+        classified = AppException(
+            message="Gemini AI is temporarily unavailable due to high upstream demand. Please retry in a moment.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_upstream_unavailable",
+        )
+    elif (
+        http_code == status.HTTP_502_BAD_GATEWAY
+        or rpc_status == "BAD_GATEWAY"
+        or (http_code is None and ("502" in msg or "bad gateway" in msg))
+    ):
+        diag["error_category"] = "upstream_bad_gateway"
+        classified = AppException(
+            message="Gemini AI encountered a temporary upstream gateway error (502). Please retry shortly.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_upstream_bad_gateway",
+        )
     elif _is_network_connection_error(exc):
         diag["error_category"] = "network_connection"
         classified = AppException(
@@ -199,18 +265,12 @@ def _map_chat_error_and_diag(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_network_error",
         )
-    elif (
-        http_code in (400, 404)
-        or rpc_status in ("INVALID_ARGUMENT", "NOT_FOUND")
-        or "400" in msg
-        or "404" in msg
-        or "invalid_argument" in msg
-    ):
-        diag["error_category"] = "invalid_request"
+    elif http_code == status.HTTP_500_INTERNAL_SERVER_ERROR or rpc_status in ("INTERNAL", "ABORTED"):
+        diag["error_category"] = "upstream_internal_error"
         classified = AppException(
-            message="Gemini chat request rejected due to invalid configuration or model.",
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            code="chat_invalid_request",
+            message="Gemini AI experienced a temporary internal error. Please retry shortly.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_service_error",
         )
     else:
         diag["error_category"] = "service_error"
@@ -485,6 +545,246 @@ def _map_citations(
     ]
 
 
+def run_gemini_call_with_retry(
+    *,
+    invoke_fn: Callable[[float | None], Any],
+    model_name: str,
+    stage: str,
+    operation: str,
+    max_attempts: int,
+    deadline_at: float | None = None,
+    per_call_timeout_seconds: float | None = None,
+    min_call_timeout_seconds: float = 4.0,
+    min_retry_call_budget_seconds: float = 6.0,
+    slow_timeout_threshold_seconds: float = 10.0,
+    slow_timeout_min_remaining_seconds: float = 20.0,
+    max_retry_wait_seconds: float = 12.0,
+    batch_index: int | None = None,
+    batch_count: int | None = None,
+    attempt_log_prefix: str = "gemini_chat",
+) -> Any:
+    """Shared deadline-aware Tenacity retry runner for AI Chat and summary operations."""
+    req_id = get_request_id()
+    resolved_max_attempts = max(1, int(max_attempts))
+    attempt_counter = 0
+    last_attempt_duration_s = 0.0
+    stop_reason_holder: dict[str, str | None] = {"reason": None}
+    batch_label = (
+        f" batch={batch_index}/{batch_count}"
+        if batch_index is not None and batch_count is not None
+        else ""
+    )
+
+    def _invoke_attempt() -> Any:
+        nonlocal attempt_counter, last_attempt_duration_s
+        attempt_counter += 1
+        remaining_before = (
+            (deadline_at - time.monotonic()) if deadline_at is not None else None
+        )
+        effective_timeout: float | None = None
+        if remaining_before is not None:
+            if remaining_before <= 2.0:
+                raise TimeoutError(f"{stage} deadline exhausted before Gemini attempt.")
+            configured_timeout = float(
+                per_call_timeout_seconds
+                if per_call_timeout_seconds is not None
+                else settings.GEMINI_CHAT_TIMEOUT_SECONDS
+            )
+            effective_timeout = max(
+                float(min_call_timeout_seconds),
+                min(configured_timeout, remaining_before - 1.0),
+            )
+        elif per_call_timeout_seconds is not None:
+            effective_timeout = float(per_call_timeout_seconds)
+
+        started = time.monotonic()
+        try:
+            result = invoke_fn(effective_timeout)
+        except Exception as exc:
+            attempt_s = time.monotonic() - started
+            last_attempt_duration_s = attempt_s
+            remaining_after = (
+                (deadline_at - time.monotonic()) if deadline_at is not None else None
+            )
+            mapped_exc, diag = _map_chat_error_and_diag(
+                exc,
+                context={"model": model_name, "operation": operation},
+            )
+            logger.info(
+                "%s_attempt_failed request_id=%s stage=%s operation=%s%s "
+                "attempt=%s max_attempts=%s model=%s effective_timeout_s=%s "
+                "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
+                "http_status=%s rpc_status=%s error_category=%s provider_classification=%s",
+                attempt_log_prefix,
+                req_id,
+                stage,
+                operation,
+                batch_label,
+                attempt_counter,
+                resolved_max_attempts,
+                model_name,
+                f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
+                f"{remaining_after:.2f}" if remaining_after is not None else "none",
+                attempt_s * 1000.0,
+                type(exc).__name__,
+                diag["http_status"] if diag["http_status"] is not None else "unknown",
+                diag["rpc_status"] or "unknown",
+                diag.get("error_category", "unknown"),
+                mapped_exc.code,
+            )
+            raise
+
+        attempt_s = time.monotonic() - started
+        last_attempt_duration_s = attempt_s
+        remaining_after = (
+            (deadline_at - time.monotonic()) if deadline_at is not None else None
+        )
+        in_tok, out_tok, reason_tok = _extract_safe_token_counts(result)
+        logger.info(
+            "%s_attempt_succeeded request_id=%s stage=%s operation=%s%s "
+            "attempt=%s max_attempts=%s model=%s effective_timeout_s=%s "
+            "remaining_deadline_s=%s duration_ms=%.1f final_outcome=succeeded "
+            "input_tokens=%s output_tokens=%s reasoning_tokens=%s",
+            attempt_log_prefix,
+            req_id,
+            stage,
+            operation,
+            batch_label,
+            attempt_counter,
+            resolved_max_attempts,
+            model_name,
+            f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
+            f"{remaining_after:.2f}" if remaining_after is not None else "none",
+            attempt_s * 1000.0,
+            in_tok if in_tok is not None else "unknown",
+            out_tok if out_tok is not None else "unknown",
+            reason_tok if reason_tok is not None else "none",
+        )
+        return result
+
+    wait_strategy = GoogleDirectedRetryWait(
+        max_wait_seconds=max_retry_wait_seconds if deadline_at is not None else 8.0
+    )
+
+    def _before_sleep(retry_state: RetryCallState) -> None:
+        exc = retry_state.outcome.exception() if retry_state.outcome else None
+        if exc is not None:
+            mapped_exc, diag = _map_chat_error_and_diag(
+                exc, context={"model": model_name, "operation": operation}
+            )
+        else:
+            mapped_exc = None
+            diag = {"error_category": "unknown", "http_status": None, "rpc_status": None, "quota_scope": "unknown"}
+        wait_seconds, wait_source = wait_strategy.resolve_wait_with_source(retry_state)
+        remaining_now = (
+            (deadline_at - time.monotonic()) if deadline_at is not None else None
+        )
+        logger.warning(
+            "gemini_retry_decision request_id=%s stage=%s operation=%s%s "
+            "model=%s attempt=%s next_attempt=%s max_attempts=%s retry_decision=retry "
+            "retry_reason=%s app_code=%s http_status=%s rpc_status=%s delay_seconds=%.2f "
+            "wait_source=%s quota_scope=%s remaining_deadline_s=%s",
+            req_id,
+            stage,
+            operation,
+            batch_label,
+            model_name,
+            retry_state.attempt_number,
+            retry_state.attempt_number + 1,
+            resolved_max_attempts,
+            diag.get("error_category", "unknown"),
+            mapped_exc.code if mapped_exc is not None else "unknown",
+            diag["http_status"] if diag["http_status"] is not None else "unknown",
+            diag["rpc_status"] or "unknown",
+            wait_seconds,
+            wait_source,
+            diag.get("quota_scope", "unknown"),
+            f"{remaining_now:.2f}" if remaining_now is not None else "none",
+        )
+
+    if deadline_at is None:
+        stop_strategy: stop_base = stop_after_attempt(resolved_max_attempts)
+    else:
+
+        class _StopOnSlowTimeout(stop_base):
+            def __call__(self, retry_state: RetryCallState) -> bool:
+                exc = retry_state.outcome.exception() if retry_state.outcome else None
+                remaining = deadline_at - time.monotonic()
+                if exc is not None and _exception_chain_has_timeout(exc):
+                    if (
+                        last_attempt_duration_s >= slow_timeout_threshold_seconds
+                        or remaining < slow_timeout_min_remaining_seconds
+                    ):
+                        stop_reason_holder["reason"] = "stop_slow_timeout"
+                        return True
+                return False
+
+        class _TrackDeadlineStop(_StopWhenDeadlineInsufficient):
+            def __call__(self, retry_state: RetryCallState) -> bool:
+                should_stop = super().__call__(retry_state)
+                if should_stop and stop_reason_holder["reason"] is None:
+                    stop_reason_holder["reason"] = "stop_deadline_budget"
+                return should_stop
+
+        stop_strategy = (
+            stop_after_attempt(resolved_max_attempts)
+            | _StopOnSlowTimeout()
+            | _TrackDeadlineStop(
+                deadline_at=deadline_at,
+                wait_strategy=wait_strategy,
+                min_call_budget_seconds=min_retry_call_budget_seconds,
+            )
+        )
+
+    retrying = Retrying(
+        retry=retry_if_exception(_is_transient_api_error),
+        stop=stop_strategy,
+        wait=wait_strategy,
+        sleep=tenacity.nap.sleep,
+        before_sleep=_before_sleep,
+        reraise=True,
+    )
+    try:
+        return retrying(_invoke_attempt)
+    except Exception as final_exc:
+        mapped_exc, diag = _map_chat_error_and_diag(
+            final_exc,
+            context={"model": model_name, "operation": operation},
+        )
+        if is_daily_quota_exhausted(final_exc):
+            stop_reason = "stop_daily_quota"
+        elif not _is_transient_api_error(final_exc):
+            stop_reason = "stop_permanent"
+        elif stop_reason_holder["reason"] is not None:
+            stop_reason = stop_reason_holder["reason"]
+        else:
+            stop_reason = "stop_max_attempts"
+
+        remaining_final = (
+            (deadline_at - time.monotonic()) if deadline_at is not None else None
+        )
+        logger.warning(
+            "gemini_retry_decision request_id=%s stage=%s operation=%s%s "
+            "model=%s attempt=%s max_attempts=%s retry_decision=%s "
+            "retry_reason=%s app_code=%s http_status=%s rpc_status=%s "
+            "remaining_deadline_s=%s final_outcome=failed",
+            req_id,
+            stage,
+            operation,
+            batch_label,
+            model_name,
+            attempt_counter,
+            resolved_max_attempts,
+            stop_reason,
+            diag.get("error_category", "unknown"),
+            mapped_exc.code,
+            diag["http_status"] if diag["http_status"] is not None else "unknown",
+            diag["rpc_status"] or "unknown",
+            f"{remaining_final:.2f}" if remaining_final is not None else "none",
+        )
+        raise
+
+
 class RagService:
     """Orchestrates MongoDB document validation, FAISS retrieval, and grounded Gemini answers."""
 
@@ -522,144 +822,27 @@ class RagService:
         deadline_at: float | None = None,
     ) -> Any:
         client = self._get_chat_client()
-        max_attempts = max(1, int(settings.GEMINI_CHAT_MAX_RETRY_ATTEMPTS))
-        req_id = get_request_id()
-        attempt_counter = 0
-        last_attempt_duration_s = 0.0
 
-        def _invoke_attempt() -> Any:
-            nonlocal attempt_counter, last_attempt_duration_s
-            attempt_counter += 1
-            remaining_before = (
-                (deadline_at - time.monotonic()) if deadline_at is not None else None
-            )
-            effective_timeout: float | None = None
-            if remaining_before is not None:
-                if remaining_before <= 2.0:
-                    raise TimeoutError("Request deadline exhausted before Gemini chat attempt.")
-                effective_timeout = max(
-                    5.0,
-                    min(settings.GEMINI_CHAT_TIMEOUT_SECONDS, remaining_before - 1.0),
-                )
+        def _call_once(effective_timeout: float | None) -> Any:
+            if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
+                return client.invoke(messages, timeout=effective_timeout)
+            return client.invoke(messages)
 
-            started = time.monotonic()
-            try:
-                if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
-                    result = client.invoke(messages, timeout=effective_timeout)
-                else:
-                    result = client.invoke(messages)
-            except Exception as exc:
-                attempt_s = time.monotonic() - started
-                last_attempt_duration_s = attempt_s
-                remaining_after = (
-                    (deadline_at - time.monotonic()) if deadline_at is not None else None
-                )
-                mapped_exc, diag = _map_chat_error_and_diag(
-                    exc,
-                    context={"model": self.chat_model_name, "operation": "chat_completion"},
-                )
-                logger.info(
-                    "gemini_chat_attempt_failed request_id=%s stage=gemini_chat "
-                    "operation=chat_completion attempt=%s model=%s effective_timeout_s=%s "
-                    "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
-                    "http_status=%s provider_classification=%s rpc_status=%s",
-                    req_id,
-                    attempt_counter,
-                    self.chat_model_name,
-                    f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
-                    f"{remaining_after:.2f}" if remaining_after is not None else "none",
-                    attempt_s * 1000.0,
-                    type(exc).__name__,
-                    diag["http_status"] if diag["http_status"] is not None else "unknown",
-                    mapped_exc.code,
-                    diag["rpc_status"] or "unknown",
-                )
-                raise
-
-            attempt_s = time.monotonic() - started
-            last_attempt_duration_s = attempt_s
-            remaining_after = (
-                (deadline_at - time.monotonic()) if deadline_at is not None else None
-            )
-            in_tok, out_tok, reason_tok = _extract_safe_token_counts(result)
-            logger.info(
-                "gemini_chat_attempt_succeeded request_id=%s stage=gemini_chat "
-                "operation=chat_completion attempt=%s model=%s effective_timeout_s=%s "
-                "remaining_deadline_s=%s duration_ms=%.1f input_tokens=%s output_tokens=%s "
-                "reasoning_tokens=%s",
-                req_id,
-                attempt_counter,
-                self.chat_model_name,
-                f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
-                f"{remaining_after:.2f}" if remaining_after is not None else "none",
-                attempt_s * 1000.0,
-                in_tok if in_tok is not None else "unknown",
-                out_tok if out_tok is not None else "unknown",
-                reason_tok if reason_tok is not None else "none",
-            )
-            return result
-
-        if deadline_at is None:
-            retrying = Retrying(
-                retry=retry_if_exception(_is_transient_api_error),
-                stop=stop_after_attempt(max_attempts),
-                wait=wait_exponential(multiplier=1, min=1, max=8),
-                sleep=tenacity.nap.sleep,
-                reraise=True,
-            )
-            return retrying(_invoke_attempt)
-
-        wait_strategy = GoogleDirectedRetryWait(max_wait_seconds=12.0)
-
-        class _StopChatOnTimeoutOrBudget(stop_base):
-            def __call__(self, retry_state: RetryCallState) -> bool:
-                exc = retry_state.outcome.exception() if retry_state.outcome else None
-                remaining = deadline_at - time.monotonic()
-                if exc is not None and _exception_chain_has_timeout(exc):
-                    # Avoid repeating full ~28s DEADLINE_EXCEEDED calls back-to-back (56s+ latency);
-                    # allow 1 bounded retry only on brief/fast timeouts with ample budget.
-                    if last_attempt_duration_s >= 10.0 or remaining < 20.0:
-                        return True
-                return False
-
-        def _before_sleep(retry_state: RetryCallState) -> None:
-            exc = retry_state.outcome.exception() if retry_state.outcome else None
-            diag = (
-                extract_safe_embedding_diagnostics(exc, context={"model": self.chat_model_name})
-                if exc is not None
-                else {"quota_scope": "unknown"}
-            )
-            wait_seconds, wait_source = wait_strategy.resolve_wait_with_source(retry_state)
-            logger.info(
-                "gemini_chat_retry_scheduled request_id=%s stage=gemini_chat operation=chat_completion "
-                "model=%s attempt=%s max_attempts=%s wait_seconds=%.2f wait_source=%s quota_scope=%s",
-                req_id,
-                self.chat_model_name,
-                retry_state.attempt_number,
-                max_attempts,
-                wait_seconds,
-                wait_source,
-                diag.get("quota_scope", "unknown"),
-            )
-
-        stop_strategy = (
-            stop_after_attempt(max_attempts)
-            | _StopChatOnTimeoutOrBudget()
-            | _StopWhenDeadlineInsufficient(
-                deadline_at=deadline_at,
-                wait_strategy=wait_strategy,
-                min_call_budget_seconds=6.0,
-            )
+        return run_gemini_call_with_retry(
+            invoke_fn=_call_once,
+            model_name=self.chat_model_name,
+            stage="gemini_chat",
+            operation="chat_completion",
+            max_attempts=max(1, int(settings.GEMINI_CHAT_MAX_RETRY_ATTEMPTS)),
+            deadline_at=deadline_at,
+            per_call_timeout_seconds=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
+            min_call_timeout_seconds=5.0,
+            min_retry_call_budget_seconds=6.0,
+            slow_timeout_threshold_seconds=10.0,
+            slow_timeout_min_remaining_seconds=20.0,
+            max_retry_wait_seconds=12.0,
+            attempt_log_prefix="gemini_chat",
         )
-        retrying = Retrying(
-            retry=retry_if_exception(_is_transient_api_error),
-            stop=stop_strategy,
-            wait=wait_strategy,
-            sleep=tenacity.nap.sleep,
-            before_sleep=_before_sleep,
-            reraise=True,
-        )
-        return retrying(_invoke_attempt)
 
     async def _validate_selected_documents(
         self,
