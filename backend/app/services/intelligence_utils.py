@@ -159,6 +159,7 @@ def get_or_create_chat_client(
     model_name: str | None = None,
     max_output_tokens: int | None = None,
     request_timeout: float | None = None,
+    thinking_level: str | None = None,
 ) -> tuple[ChatModelClient, str]:
     """Resolve chat client and active model identifier."""
     active_model = (model_name or settings.GEMINI_CHAT_MODEL).strip()
@@ -170,11 +171,17 @@ def get_or_create_chat_client(
         else settings.GEMINI_MAX_OUTPUT_TOKENS
     )
     resolved_timeout = 45.0 if request_timeout is None else float(request_timeout)
+    resolved_thinking = (
+        thinking_level
+        if thinking_level is not None
+        else settings.GEMINI_THINKING_LEVEL
+    )
     return (
         create_gemini_chat_client(
             model_name=active_model,
             max_output_tokens=resolved_tokens,
             request_timeout=resolved_timeout,
+            thinking_level=resolved_thinking,
         ),
         active_model,
     )
@@ -253,7 +260,7 @@ def _invoke_with_retry(
                 "gemini_intelligence_attempt_failed request_id=%s stage=%s operation=%s "
                 "batch=%s/%s attempt=%s model=%s effective_timeout_s=%s "
                 "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
-                "http_status=%s error_category=%s",
+                "http_status=%s rpc_status=%s error_category=%s app_code=%s",
                 req_id,
                 stage,
                 operation,
@@ -266,6 +273,8 @@ def _invoke_with_retry(
                 attempt_s * 1000.0,
                 type(exc).__name__,
                 diag["http_status"] if diag["http_status"] is not None else "unknown",
+                diag["rpc_status"] or "unknown",
+                diag.get("error_category", "unknown"),
                 mapped_exc.code,
             )
             raise

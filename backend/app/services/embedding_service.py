@@ -233,14 +233,17 @@ def _is_transient_api_error(exc: BaseException) -> bool:
     # Never retry permanent HTTP client failures detected via SDK exception codes
     current: BaseException | None = exc
     seen: set[int] = set()
+    has_transport_failure = False
     while current is not None and id(current) not in seen and len(seen) < 10:
         seen.add(id(current))
         code = getattr(current, "code", None)
         if isinstance(code, int) and code in _PERMANENT_HTTP_STATUS_CODES:
             return False
+        if isinstance(current, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.NetworkError)):
+            has_transport_failure = True
         current = current.__cause__ if current.__cause__ is not None else current.__context__
 
-    if isinstance(exc, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.ConnectError)):
+    if has_transport_failure:
         return True
 
     text = str(exc).lower()

@@ -1,10 +1,10 @@
 import apiClient from "./client";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
-// Coordinated with backend RAG_REQUEST_DEADLINE_SECONDS (60s) + network response buffer.
-export const CHAT_REQUEST_TIMEOUT_MS = 75000;
-// Coordinated with backend SUMMARY_REQUEST_DEADLINE_SECONDS (90s) + response buffer.
-export const SUMMARY_REQUEST_TIMEOUT_MS = 105000;
+// Coordinated with backend RAG_REQUEST_DEADLINE_SECONDS (70s) + network response buffer.
+export const CHAT_REQUEST_TIMEOUT_MS = 85000;
+// Coordinated with backend SUMMARY_REQUEST_DEADLINE_SECONDS (150s) + response buffer.
+export const SUMMARY_REQUEST_TIMEOUT_MS = 165000;
 
 export const healthApi = {
   check: (probeDb = false) =>

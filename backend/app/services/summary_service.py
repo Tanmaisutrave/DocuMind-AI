@@ -2,7 +2,9 @@
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import logging
+import threading
 import time
 from typing import Any
 from uuid import uuid4
@@ -28,6 +30,71 @@ from app.services.intelligence_utils import (
 from app.services.rag_service import ChatModelClient
 
 logger = logging.getLogger(__name__)
+
+_MAP_CHECKPOINT_TTL_SECONDS = 600.0
+_MAP_CHECKPOINT_MAX_ENTRIES = 64
+_MAP_CHECKPOINT_LOCK = threading.Lock()
+_MAP_CHECKPOINT_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def clear_summary_map_checkpoints(prefix: str | None = None) -> None:
+    """Clear in-memory map-phase summary checkpoints (all or by owner/document prefix)."""
+    with _MAP_CHECKPOINT_LOCK:
+        if prefix is None:
+            _MAP_CHECKPOINT_CACHE.clear()
+            return
+        stale_keys = [k for k in _MAP_CHECKPOINT_CACHE if k.startswith(prefix)]
+        for k in stale_keys:
+            _MAP_CHECKPOINT_CACHE.pop(k, None)
+
+
+def _prune_expired_checkpoints_locked(now: float) -> None:
+    expired = [k for k, (expires_at, _data) in _MAP_CHECKPOINT_CACHE.items() if expires_at <= now]
+    for k in expired:
+        _MAP_CHECKPOINT_CACHE.pop(k, None)
+    while len(_MAP_CHECKPOINT_CACHE) > _MAP_CHECKPOINT_MAX_ENTRIES:
+        oldest_key = next(iter(_MAP_CHECKPOINT_CACHE))
+        _MAP_CHECKPOINT_CACHE.pop(oldest_key, None)
+
+
+def _checkpoint_namespace(
+    owner_id: str,
+    document_id: str,
+    summary_type: SummaryType,
+    source_char_count: int,
+    document_updated_at: datetime,
+    active_model: str,
+    batch_count: int,
+) -> str:
+    doc_ver = document_updated_at.isoformat() if hasattr(document_updated_at, "isoformat") else str(document_updated_at)
+    return (
+        f"{owner_id}:{document_id}:{summary_type}:{source_char_count}:"
+        f"{doc_ver}:{active_model}:{batch_count}"
+    )
+
+
+def _get_cached_map_section(namespace: str, batch_hash: str) -> str | None:
+    now = time.monotonic()
+    with _MAP_CHECKPOINT_LOCK:
+        _prune_expired_checkpoints_locked(now)
+        entry = _MAP_CHECKPOINT_CACHE.get(namespace)
+        if entry is None:
+            return None
+        expires_at, sections = entry
+        if expires_at <= now:
+            _MAP_CHECKPOINT_CACHE.pop(namespace, None)
+            return None
+        return sections.get(batch_hash)
+
+
+def _save_cached_map_section(namespace: str, batch_hash: str, section_summary: str) -> None:
+    now = time.monotonic()
+    with _MAP_CHECKPOINT_LOCK:
+        _prune_expired_checkpoints_locked(now)
+        entry = _MAP_CHECKPOINT_CACHE.get(namespace)
+        sections = dict(entry[1]) if entry is not None else {}
+        sections[batch_hash] = section_summary
+        _MAP_CHECKPOINT_CACHE[namespace] = (now + _MAP_CHECKPOINT_TTL_SECONDS, sections)
 
 _LOOP_SUMMARY_LOCKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str, str], asyncio.Lock]
@@ -234,6 +301,7 @@ async def _generate_summary_text(
     limitations_note: str | None,
     deadline_at: float,
     reduce_char_limit: int,
+    checkpoint_namespace: str | None = None,
 ) -> str:
     style_instruction = SUMMARY_STYLE_GUIDANCE[summary_type]
     limitation_hint = (
@@ -268,10 +336,21 @@ async def _generate_summary_text(
         )
         summary_text = str(payload.get("summary") or "").strip()
     else:
-        # Hierarchical map-reduce summarization covering every non-empty extracted page
+        # Hierarchical map-reduce summarization covering every non-empty extracted page.
+        # Partial section checkpoints let retries resume completed map batches without repeating calls.
         section_summaries: list[str] = []
         total_sections = len(batches)
         for idx, batch in enumerate(batches, start=1):
+            batch_hash = hashlib.sha256(f"{idx}:{batch}".encode("utf-8")).hexdigest()
+            cached_part = (
+                _get_cached_map_section(checkpoint_namespace, batch_hash)
+                if checkpoint_namespace
+                else None
+            )
+            if cached_part:
+                section_summaries.append(f"[Section {idx}/{total_sections}]\n{cached_part}")
+                continue
+
             _ensure_deadline_remaining(
                 deadline_at,
                 min_required_seconds=6.0,
@@ -305,6 +384,8 @@ async def _generate_summary_text(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     code="empty_ai_response",
                 )
+            if checkpoint_namespace:
+                _save_cached_map_section(checkpoint_namespace, batch_hash, part)
             section_summaries.append(f"[Section {idx}/{total_sections}]\n{part}")
 
         combined_sections = await _reduce_section_summaries(
@@ -436,11 +517,24 @@ async def summarize_document(
                 chat_client=chat_client,
                 model_name=model_name,
                 request_timeout=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
+                thinking_level=settings.SUMMARY_THINKING_LEVEL,
             )
             batches = build_page_tagged_batches(
                 non_empty_pages,
                 max_chars_per_batch=effective_batch_limit,
             )
+            checkpoint_ns = _checkpoint_namespace(
+                owner_id=owner_id,
+                document_id=document.id,
+                summary_type=summary_type,
+                source_char_count=document.extracted_char_count,
+                document_updated_at=document.updated_at,
+                active_model=active_model,
+                batch_count=len(batches),
+            )
+            if regenerate:
+                clear_summary_map_checkpoints(f"{owner_id}:{document.id}:")
+
             summary_text = await _generate_summary_text(
                 client=client,
                 active_model=active_model,
@@ -450,7 +544,9 @@ async def summarize_document(
                 limitations_note=limitations_note,
                 deadline_at=deadline_at,
                 reduce_char_limit=effective_reduce_limit,
+                checkpoint_namespace=checkpoint_ns,
             )
+            clear_summary_map_checkpoints(f"{owner_id}:{document.id}:{summary_type}:")
 
             now = datetime.now(timezone.utc)
             update_fields: dict[str, Any] = {

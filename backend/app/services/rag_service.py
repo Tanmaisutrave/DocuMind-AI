@@ -8,6 +8,7 @@ import time
 from typing import Any, Protocol, Sequence
 
 from fastapi import status
+import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pymongo.asynchronous.database import AsyncDatabase
@@ -109,6 +110,32 @@ def _extract_safe_token_counts(response: Any) -> tuple[int | None, int | None, i
     return in_tok, out_tok, reason_tok
 
 
+def _is_network_connection_error(exc: BaseException) -> bool:
+    """Return True if exc or its cause/context chain is a transport/connection failure."""
+    markers = (
+        "connection refused",
+        "connection reset",
+        "connection aborted",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "network is unreachable",
+        "ssl",
+        "tls",
+        "dns",
+    )
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen and len(seen) < 10:
+        seen.add(id(current))
+        if isinstance(current, (ConnectionError, httpx.NetworkError)):
+            return True
+        if any(m in str(current).lower() for m in markers):
+            return True
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return False
+
+
 def _map_chat_error_and_diag(
     exc: BaseException,
     context: dict[str, Any] | None = None,
@@ -127,6 +154,7 @@ def _map_chat_error_and_diag(
         or "resource_exhausted" in msg
         or "quota" in msg
     ):
+        diag["error_category"] = "rate_limited"
         classified = AppException(
             message="Gemini chat API rate limit or quota exceeded. Please retry shortly.",
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -141,16 +169,35 @@ def _map_chat_error_and_diag(
         or "permission_denied" in msg
         or "unauthenticated" in msg
     ):
+        diag["error_category"] = "auth_failed"
         classified = AppException(
             message="Gemini API authentication failed. Verify GEMINI_API_KEY in backend/.env.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_auth_failed",
         )
     elif _exception_chain_has_timeout(exc):
+        is_upstream_deadline = (
+            http_code in (408, 504)
+            or rpc_status == "DEADLINE_EXCEEDED"
+            or "deadline_exceeded" in msg
+            or "504" in msg
+        )
+        diag["error_category"] = (
+            "upstream_deadline_exceeded"
+            if is_upstream_deadline
+            else "client_socket_timeout"
+        )
         classified = AppException(
             message="The Gemini AI request timed out while waiting for a response. Please try again.",
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             code="chat_timeout",
+        )
+    elif _is_network_connection_error(exc):
+        diag["error_category"] = "network_connection"
+        classified = AppException(
+            message="Unable to reach the Gemini AI service due to a network error. Please retry shortly.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_network_error",
         )
     elif (
         http_code in (400, 404)
@@ -159,12 +206,14 @@ def _map_chat_error_and_diag(
         or "404" in msg
         or "invalid_argument" in msg
     ):
+        diag["error_category"] = "invalid_request"
         classified = AppException(
             message="Gemini chat request rejected due to invalid configuration or model.",
             status_code=status.HTTP_502_BAD_GATEWAY,
             code="chat_invalid_request",
         )
     else:
+        diag["error_category"] = "service_error"
         classified = AppException(
             message="Failed to generate a response from the Gemini chat model.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -188,13 +237,14 @@ def _classify_chat_error(
         duration_ms = ctx.get("duration_ms")
         logger.warning(
             "gemini_chat_failed request_id=%s stage=%s operation=%s model=%s app_code=%s "
-            "http_status=%s rpc_status=%s quota_scope=%s retry_delay=%s retry_after=%s "
-            "exception_chain=%s duration_ms=%s",
+            "error_category=%s http_status=%s rpc_status=%s quota_scope=%s retry_delay=%s "
+            "retry_after=%s exception_chain=%s duration_ms=%s",
             req_id,
             stage,
             diag["operation"],
             diag["model"],
             classified.code,
+            diag.get("error_category", "unknown"),
             diag["http_status"] if diag["http_status"] is not None else "unknown",
             diag["rpc_status"] or "unknown",
             diag["quota_scope"],
@@ -239,11 +289,30 @@ def is_fixed_sampling_model(model_name: str) -> bool:
     return normalized in _FIXED_SAMPLING_MODELS
 
 
+def supports_thinking_level(model_name: str) -> bool:
+    """Return True when the Gemini model supports explicit thinking_level bounds."""
+    normalized = model_name.strip().lower().rsplit("/", 1)[-1]
+    normalized = re.sub(r"^[a-z]{2,}\.(?=(?:gemini|gemma)-)", "", normalized)
+    normalized = re.sub(r"-\d{3}$", "", normalized)
+    try:
+        from langchain_google_genai import chat_models as _cm
+
+        profile_fn = getattr(_cm, "_get_default_model_profile", None)
+        if callable(profile_fn):
+            profile = profile_fn(normalized)
+            if isinstance(profile, dict) and "reasoning_effort_levels" in profile:
+                return bool(profile.get("reasoning_effort_levels"))
+    except Exception:
+        pass
+    return normalized.startswith(("gemini-2.5", "gemini-3", "gemini-4"))
+
+
 def create_gemini_chat_client(
     model_name: str | None = None,
     max_output_tokens: int | None = None,
     temperature: float | None = None,
     request_timeout: float = 45.0,
+    thinking_level: str | None = None,
 ) -> ChatGoogleGenerativeAI:
     """Instantiate a configured LangChain ChatGoogleGenerativeAI client."""
     if not settings.is_gemini_configured:
@@ -257,6 +326,11 @@ def create_gemini_chat_client(
         if max_output_tokens is not None
         else settings.GEMINI_MAX_OUTPUT_TOKENS
     )
+    resolved_thinking = (
+        thinking_level
+        if thinking_level is not None
+        else settings.GEMINI_THINKING_LEVEL
+    )
 
     client_kwargs: dict[str, Any] = {
         "model": selected_model,
@@ -267,6 +341,8 @@ def create_gemini_chat_client(
         "client_args": {"timeout": request_timeout},
         "response_mime_type": "application/json",
     }
+    if resolved_thinking and supports_thinking_level(selected_model):
+        client_kwargs["thinking_level"] = resolved_thinking
     if not is_fixed_sampling_model(selected_model):
         client_kwargs["temperature"] = 0.1 if temperature is None else temperature
 
@@ -436,6 +512,7 @@ class RagService:
                 model_name=self.chat_model_name,
                 max_output_tokens=min(settings.GEMINI_MAX_OUTPUT_TOKENS, 2048),
                 request_timeout=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
+                thinking_level=settings.GEMINI_THINKING_LEVEL,
             )
         return self._chat_client
 

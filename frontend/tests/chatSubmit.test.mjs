@@ -86,7 +86,8 @@ test("Coordinated timeout configuration and cancellation handling exist in API c
   assert.match(clientSrc, /timeout:\s*45000/);
   assert.match(clientSrc, /request_canceled/);
   assert.match(clientSrc, /request_timeout/);
-  assert.match(endpointsSrc, /CHAT_REQUEST_TIMEOUT_MS\s*=\s*75000/);
+  assert.match(endpointsSrc, /CHAT_REQUEST_TIMEOUT_MS\s*=\s*85000/);
   assert.match(workspaceSrc, /submissionLockRef/);
+  assert.match(workspaceSrc, /lastFailedQuestion/);
   assert.match(workspaceSrc, /finally\s*\{[\s\S]*submissionLockRef\.current\.release\(\)[\s\S]*setAsking\(false\)/);
 });

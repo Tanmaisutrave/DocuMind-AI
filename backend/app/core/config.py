@@ -98,7 +98,8 @@ class Settings(BaseSettings):
     GEMINI_CHAT_MODEL: str = "gemini-3.6-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_MAX_OUTPUT_TOKENS: int = Field(default=4096, ge=256, le=65536)
-    GEMINI_CHAT_TIMEOUT_SECONDS: float = Field(default=28.0, ge=5.0, le=120.0)
+    GEMINI_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] | None = "low"
+    GEMINI_CHAT_TIMEOUT_SECONDS: float = Field(default=40.0, ge=5.0, le=120.0)
     GEMINI_CHAT_MAX_RETRY_ATTEMPTS: int = Field(default=4, ge=1, le=6)
 
     # MongoDB configuration (PyMongo Async API)
@@ -138,12 +139,13 @@ class Settings(BaseSettings):
     RAG_SIMILARITY_THRESHOLD: float = Field(default=0.30, ge=0.0, le=1.0)
     RAG_MAX_QUESTION_LENGTH: int = Field(default=2000, ge=50, le=10000)
     RAG_MAX_CONTEXT_CHARS: int = Field(default=10000, ge=1000, le=100000)
-    RAG_REQUEST_DEADLINE_SECONDS: float = Field(default=60.0, ge=15.0, le=180.0)
+    RAG_REQUEST_DEADLINE_SECONDS: float = Field(default=70.0, ge=15.0, le=180.0)
 
     # Whole-document summarization configuration
-    SUMMARY_REQUEST_DEADLINE_SECONDS: float = Field(default=90.0, ge=15.0, le=300.0)
-    SUMMARY_PER_CALL_TIMEOUT_SECONDS: float = Field(default=28.0, ge=5.0, le=120.0)
-    SUMMARY_MAX_RETRY_ATTEMPTS: int = Field(default=2, ge=1, le=4)
+    SUMMARY_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] | None = "low"
+    SUMMARY_REQUEST_DEADLINE_SECONDS: float = Field(default=150.0, ge=15.0, le=300.0)
+    SUMMARY_PER_CALL_TIMEOUT_SECONDS: float = Field(default=45.0, ge=5.0, le=120.0)
+    SUMMARY_MAX_RETRY_ATTEMPTS: int = Field(default=3, ge=1, le=4)
     SUMMARY_BATCH_CHAR_LIMIT: int = Field(default=9000, ge=500, le=24000)
     SUMMARY_REDUCE_CHAR_LIMIT: int = Field(default=8000, ge=500, le=24000)
 

@@ -32,7 +32,7 @@ test("17. Summary tracker prevents duplicate submissions and verifies loading cl
 
   const endpointsSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/api/endpoints.js"), "utf8");
   const pageSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/AISummariesPage.jsx"), "utf8");
-  assert.match(endpointsSrc, /SUMMARY_REQUEST_TIMEOUT_MS\s*=\s*105000/);
+  assert.match(endpointsSrc, /SUMMARY_REQUEST_TIMEOUT_MS\s*=\s*165000/);
   assert.match(pageSrc, /Retry Summary/);
 });
 

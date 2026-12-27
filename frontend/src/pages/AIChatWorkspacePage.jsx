@@ -105,6 +105,7 @@ export default function AIChatWorkspacePage() {
   const [messages, setMessages] = useState([]);
   const [asking, setAsking] = useState(false);
   const [chatError, setChatError] = useState("");
+  const [lastFailedQuestion, setLastFailedQuestion] = useState("");
   const submissionLockRef = useRef(null);
   if (submissionLockRef.current === null) {
     submissionLockRef.current = createSubmissionLock();
@@ -181,6 +182,7 @@ export default function AIChatWorkspacePage() {
       }
       setLoadingMessages(true);
       setChatError("");
+      setLastFailedQuestion("");
       try {
         const { data } = await chatApi.getSession(sessionId);
         const uiMessages = (data.messages || []).map(mapSessionMessageToUi);
@@ -324,6 +326,7 @@ export default function AIChatWorkspacePage() {
       activeChatControllerRef.current = null;
     }
     setChatError("");
+    setLastFailedQuestion("");
     try {
       const { data } = await chatApi.createSession({});
       setSessions((prev) => [data, ...prev]);
@@ -407,6 +410,7 @@ export default function AIChatWorkspacePage() {
     activeChatControllerRef.current = controller;
 
     setChatError("");
+    setLastFailedQuestion("");
     setAsking(true);
 
     let targetSessionId = activeSessionId;
@@ -472,6 +476,7 @@ export default function AIChatWorkspacePage() {
         minute: "2-digit",
       });
       setChatError(errorMessage);
+      setLastFailedQuestion(trimmedQuestion);
       setMessages((prev) =>
         applyFailedChatTurn(prev, optimisticUserId, errorMessage, errTime)
       );
@@ -987,10 +992,23 @@ export default function AIChatWorkspacePage() {
               {chatError && (
                 <div
                   role="alert"
-                  className="mx-3.5 mb-2 flex items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-300"
+                  className="mx-3.5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-300"
                 >
-                  <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{chatError}</span>
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{chatError}</span>
+                  </div>
+                  {lastFailedQuestion && (
+                    <button
+                      type="button"
+                      disabled={asking}
+                      onClick={() => handleSendQuestion(lastFailedQuestion)}
+                      className="inline-flex items-center gap-1 rounded-full border border-red-400/60 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:bg-red-950/60 dark:text-red-200"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      Retry
+                    </button>
+                  )}
                 </div>
               )}
 
