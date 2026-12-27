@@ -89,11 +89,31 @@ class RagAnswerResult:
     insufficient_context: bool
 
 
-def _classify_chat_error(
+def _extract_safe_token_counts(response: Any) -> tuple[int | None, int | None, int | None]:
+    """Extract non-sensitive integer token counts from LangChain AIMessage metadata."""
+    usage = getattr(response, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        resp_meta = getattr(response, "response_metadata", None)
+        if isinstance(resp_meta, dict):
+            usage = resp_meta.get("usage_metadata") or resp_meta.get("token_usage")
+    if not isinstance(usage, dict):
+        return None, None, None
+
+    def _safe_int(val: Any) -> int | None:
+        return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+    in_tok = _safe_int(usage.get("input_tokens") or usage.get("prompt_token_count"))
+    out_tok = _safe_int(usage.get("output_tokens") or usage.get("candidates_token_count"))
+    details = usage.get("output_token_details")
+    reason_tok = _safe_int(details.get("reasoning")) if isinstance(details, dict) else None
+    return in_tok, out_tok, reason_tok
+
+
+def _map_chat_error_and_diag(
     exc: BaseException,
     context: dict[str, Any] | None = None,
-) -> AppException:
-    """Convert raw Gemini chat/network errors into safe, actionable AppExceptions."""
+) -> tuple[AppException, dict[str, Any]]:
+    """Classify Gemini chat/network errors cleanly and extract whitelisted diagnostics."""
     diag = extract_safe_embedding_diagnostics(exc, context=context)
     http_code = diag.get("http_status")
     rpc_status = (diag.get("rpc_status") or "").upper()
@@ -150,6 +170,16 @@ def _classify_chat_error(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_service_error",
         )
+
+    return classified, diag
+
+
+def _classify_chat_error(
+    exc: BaseException,
+    context: dict[str, Any] | None = None,
+) -> AppException:
+    """Convert raw Gemini chat/network errors into safe, actionable AppExceptions."""
+    classified, diag = _map_chat_error_and_diag(exc, context=context)
 
     try:
         ctx = context or {}
@@ -417,18 +447,80 @@ class RagService:
         client = self._get_chat_client()
         max_attempts = max(1, int(settings.GEMINI_CHAT_MAX_RETRY_ATTEMPTS))
         req_id = get_request_id()
+        attempt_counter = 0
+        last_attempt_duration_s = 0.0
 
         def _invoke_attempt() -> Any:
-            if deadline_at is not None and isinstance(client, ChatGoogleGenerativeAI):
-                remaining = deadline_at - time.monotonic()
-                if remaining <= 2.0:
+            nonlocal attempt_counter, last_attempt_duration_s
+            attempt_counter += 1
+            remaining_before = (
+                (deadline_at - time.monotonic()) if deadline_at is not None else None
+            )
+            effective_timeout: float | None = None
+            if remaining_before is not None:
+                if remaining_before <= 2.0:
                     raise TimeoutError("Request deadline exhausted before Gemini chat attempt.")
-                attempt_timeout = max(
+                effective_timeout = max(
                     5.0,
-                    min(settings.GEMINI_CHAT_TIMEOUT_SECONDS, remaining - 1.0),
+                    min(settings.GEMINI_CHAT_TIMEOUT_SECONDS, remaining_before - 1.0),
                 )
-                return client.invoke(messages, timeout=attempt_timeout)
-            return client.invoke(messages)
+
+            started = time.monotonic()
+            try:
+                if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
+                    result = client.invoke(messages, timeout=effective_timeout)
+                else:
+                    result = client.invoke(messages)
+            except Exception as exc:
+                attempt_s = time.monotonic() - started
+                last_attempt_duration_s = attempt_s
+                remaining_after = (
+                    (deadline_at - time.monotonic()) if deadline_at is not None else None
+                )
+                mapped_exc, diag = _map_chat_error_and_diag(
+                    exc,
+                    context={"model": self.chat_model_name, "operation": "chat_completion"},
+                )
+                logger.info(
+                    "gemini_chat_attempt_failed request_id=%s stage=gemini_chat "
+                    "operation=chat_completion attempt=%s model=%s effective_timeout_s=%s "
+                    "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
+                    "http_status=%s provider_classification=%s rpc_status=%s",
+                    req_id,
+                    attempt_counter,
+                    self.chat_model_name,
+                    f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
+                    f"{remaining_after:.2f}" if remaining_after is not None else "none",
+                    attempt_s * 1000.0,
+                    type(exc).__name__,
+                    diag["http_status"] if diag["http_status"] is not None else "unknown",
+                    mapped_exc.code,
+                    diag["rpc_status"] or "unknown",
+                )
+                raise
+
+            attempt_s = time.monotonic() - started
+            last_attempt_duration_s = attempt_s
+            remaining_after = (
+                (deadline_at - time.monotonic()) if deadline_at is not None else None
+            )
+            in_tok, out_tok, reason_tok = _extract_safe_token_counts(result)
+            logger.info(
+                "gemini_chat_attempt_succeeded request_id=%s stage=gemini_chat "
+                "operation=chat_completion attempt=%s model=%s effective_timeout_s=%s "
+                "remaining_deadline_s=%s duration_ms=%.1f input_tokens=%s output_tokens=%s "
+                "reasoning_tokens=%s",
+                req_id,
+                attempt_counter,
+                self.chat_model_name,
+                f"{effective_timeout:.1f}" if effective_timeout is not None else "default",
+                f"{remaining_after:.2f}" if remaining_after is not None else "none",
+                attempt_s * 1000.0,
+                in_tok if in_tok is not None else "unknown",
+                out_tok if out_tok is not None else "unknown",
+                reason_tok if reason_tok is not None else "none",
+            )
+            return result
 
         if deadline_at is None:
             retrying = Retrying(
@@ -446,9 +538,11 @@ class RagService:
             def __call__(self, retry_state: RetryCallState) -> bool:
                 exc = retry_state.outcome.exception() if retry_state.outcome else None
                 remaining = deadline_at - time.monotonic()
-                # Timeouts need sufficient budget (>= 20s) to attempt another completion safely
-                if exc is not None and _exception_chain_has_timeout(exc) and remaining < 20.0:
-                    return True
+                if exc is not None and _exception_chain_has_timeout(exc):
+                    # Avoid repeating full ~28s DEADLINE_EXCEEDED calls back-to-back (56s+ latency);
+                    # allow 1 bounded retry only on brief/fast timeouts with ample budget.
+                    if last_attempt_duration_s >= 10.0 or remaining < 20.0:
+                        return True
                 return False
 
         def _before_sleep(retry_state: RetryCallState) -> None:

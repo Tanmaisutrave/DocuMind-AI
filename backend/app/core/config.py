@@ -137,7 +137,7 @@ class Settings(BaseSettings):
     RAG_TOP_K: int = Field(default=5, ge=1, le=20)
     RAG_SIMILARITY_THRESHOLD: float = Field(default=0.30, ge=0.0, le=1.0)
     RAG_MAX_QUESTION_LENGTH: int = Field(default=2000, ge=50, le=10000)
-    RAG_MAX_CONTEXT_CHARS: int = Field(default=16000, ge=1000, le=100000)
+    RAG_MAX_CONTEXT_CHARS: int = Field(default=10000, ge=1000, le=100000)
     RAG_REQUEST_DEADLINE_SECONDS: float = Field(default=60.0, ge=15.0, le=180.0)
 
     @property
