@@ -1,18 +1,27 @@
-"""Google Gemini embedding service with batching, deduplication, and rate-limit retries."""
+"""Google Gemini embedding service with batching, deduplication, pacing, and Google-directed retries."""
 
+import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
+import math
 import re
-from typing import Any, Protocol, Sequence
+import threading
+import time
+from typing import Any, Callable, Protocol, Sequence
 
 from fastapi import status
 from google.genai.errors import APIError as GoogleAPIError
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from tenacity import (
-    retry,
+    RetryCallState,
+    Retrying,
     retry_if_exception,
     stop_after_attempt,
-    wait_exponential,
+    wait_exponential_jitter,
 )
+import tenacity.nap
+from tenacity.wait import wait_base
 
 from app.core.config import settings
 from app.core.exceptions import AppException, ConfigurationError
@@ -21,7 +30,9 @@ from app.services.chunking_service import compute_content_hash
 
 DEFAULT_EMBEDDING_TIMEOUT_SECONDS = 45.0
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._:/+-]")
+_DURATION_SECONDS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s?\s*$", re.IGNORECASE)
 _MAX_DIAGNOSTIC_TOKEN_LEN = 160
+_PERMANENT_HTTP_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +47,130 @@ class EmbeddingClient(Protocol):
         """Embed a single search query."""
 
 
+class SharedEmbeddingRateLimiter:
+    """Thread-safe, process-local request pacer for Gemini embedding HTTP calls.
+
+    Coordinates request start spacing across all EmbeddingService callers (both
+    document indexing batches and search query embeddings) within one Python
+    worker process. Multi-worker deployments require an external distributed rate
+    limiter (such as Redis) to coordinate across separate OS processes.
+    """
+
+    def __init__(
+        self,
+        min_interval_seconds: float | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._next_allowed_at: float | None = None
+        self._fixed_interval = min_interval_seconds
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._sleep: Callable[[float], None] = sleep_fn or time.sleep
+
+    def get_min_interval_seconds(self) -> float:
+        """Return the active minimum spacing interval in seconds."""
+        if self._fixed_interval is not None:
+            return max(0.0, float(self._fixed_interval))
+        return max(0.0, float(settings.EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS))
+
+    def reset(self) -> None:
+        """Clear scheduled request pacing state (primarily for isolated tests)."""
+        with self._lock:
+            self._next_allowed_at = None
+
+    def _reserve_wait_seconds(self) -> float:
+        interval = self.get_min_interval_seconds()
+        if interval <= 0.0:
+            return 0.0
+        with self._lock:
+            now = self._clock()
+            scheduled_start = (
+                now if self._next_allowed_at is None else max(now, self._next_allowed_at)
+            )
+            self._next_allowed_at = scheduled_start + interval
+            return max(0.0, scheduled_start - now)
+
+    def acquire(self) -> float:
+        """Block outside the lock until the next paced request slot arrives."""
+        wait_seconds = self._reserve_wait_seconds()
+        if wait_seconds > 0.0:
+            self._sleep(wait_seconds)
+        return wait_seconds
+
+    async def acquire_async(self) -> float:
+        """Asynchronously yield outside the lock until the next paced request slot arrives."""
+        wait_seconds = self._reserve_wait_seconds()
+        if wait_seconds > 0.0:
+            await asyncio.sleep(wait_seconds)
+        return wait_seconds
+
+
+_SHARED_EMBEDDING_RATE_LIMITER = SharedEmbeddingRateLimiter()
+
+
+def get_shared_embedding_rate_limiter() -> SharedEmbeddingRateLimiter:
+    """Return the process-wide shared embedding request rate limiter."""
+    return _SHARED_EMBEDDING_RATE_LIMITER
+
+
+class GoogleDirectedRetryWait(wait_base):
+    """Respect Google RetryInfo.retryDelay or Retry-After; fall back to bounded jitter."""
+
+    def __init__(self, max_wait_seconds: float | None = None) -> None:
+        self._fixed_max_wait = max_wait_seconds
+
+    def get_max_wait_seconds(self) -> float:
+        """Return bounded maximum wait per retry attempt."""
+        configured = (
+            self._fixed_max_wait
+            if self._fixed_max_wait is not None
+            else settings.EMBEDDING_MAX_RETRY_WAIT_SECONDS
+        )
+        return max(1.0, float(configured))
+
+    def resolve_wait_with_source(self, retry_state: RetryCallState) -> tuple[float, str]:
+        """Compute bounded retry sleep duration and its decision source."""
+        max_wait = self.get_max_wait_seconds()
+        exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
+        if exc is not None:
+            diag = extract_safe_embedding_diagnostics(exc)
+            google_delay = _parse_retry_delay_seconds(diag.get("retry_delay"))
+            if google_delay is not None and google_delay > 0.0:
+                bounded = min(google_delay, max_wait)
+                return bounded, "google_retry_delay"
+
+            retry_after_secs = diag.get("retry_after_seconds")
+            if isinstance(retry_after_secs, (int, float)) and retry_after_secs > 0.0:
+                bounded = min(float(retry_after_secs), max_wait)
+                return bounded, "retry_after_header"
+
+        fallback = wait_exponential_jitter(
+            initial=1.0,
+            max=max_wait,
+            exp_base=2,
+            jitter=1.0,
+        )(retry_state)
+        bounded_fallback = min(max(0.0, float(fallback)), max_wait)
+        return bounded_fallback, "exponential_jitter"
+
+    def __call__(self, retry_state: RetryCallState) -> float:
+        wait_seconds, _source = self.resolve_wait_with_source(retry_state)
+        return wait_seconds
+
+
 def _is_transient_api_error(exc: BaseException) -> bool:
     """Detect rate-limit (429 / quota) or transient network/server errors worth retrying."""
+    # Never retry permanent HTTP client failures detected via SDK exception codes
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen and len(seen) < 10:
+        seen.add(id(current))
+        code = getattr(current, "code", None)
+        if isinstance(code, int) and code in _PERMANENT_HTTP_STATUS_CODES:
+            return False
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+
     text = str(exc).lower()
     permanent_markers = (
         "400",
@@ -83,11 +216,45 @@ def _sanitize_meta_token(value: Any, max_len: int = _MAX_DIAGNOSTIC_TOKEN_LEN) -
     return sanitized[:max_len]
 
 
-def _extract_retry_after_header(response: Any) -> str | None:
-    """Read only the Retry-After header case-insensitively without touching other headers."""
+def _parse_retry_after_raw(retry_after_raw: str) -> float | None:
+    """Parse HTTP Retry-After header value (seconds or HTTP-date) into non-negative seconds."""
+    if not retry_after_raw:
+        return None
+    match = _DURATION_SECONDS_RE.match(retry_after_raw)
+    if match:
+        seconds = float(match.group(1))
+        return seconds if math.isfinite(seconds) and seconds >= 0.0 else None
+    try:
+        parsed_dt = parsedate_to_datetime(retry_after_raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+    delta = (parsed_dt - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, delta) if math.isfinite(delta) else None
+
+
+def _parse_retry_delay_seconds(raw_value: Any) -> float | None:
+    """Safely parse Google Duration ('47s') or numeric Retry-After string into non-negative seconds."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if math.isfinite(val) and val >= 0.0 else None
+    if not isinstance(raw_value, str):
+        return None
+    match = _DURATION_SECONDS_RE.match(raw_value)
+    if not match:
+        return None
+    seconds = float(match.group(1))
+    return seconds if math.isfinite(seconds) and seconds >= 0.0 else None
+
+
+def _extract_retry_after_seconds(response: Any) -> tuple[str | None, float | None]:
+    """Read only the Retry-After header case-insensitively and parse into sanitized token + seconds."""
     headers = getattr(response, "headers", None)
     if headers is None:
-        return None
+        return None, None
     try:
         raw = headers.get("retry-after")
         if raw is None and hasattr(headers, "items"):
@@ -95,9 +262,14 @@ def _extract_retry_after_header(response: Any) -> str | None:
                 if isinstance(key, str) and key.lower() == "retry-after":
                     raw = val
                     break
-        return _sanitize_meta_token(raw, max_len=64)
+        if raw is None:
+            return None, None
+        raw_str = str(raw).strip()
+        if not raw_str:
+            return None, None
+        return _sanitize_meta_token(raw_str, max_len=64), _parse_retry_after_raw(raw_str)
     except Exception:
-        return None
+        return None, None
 
 
 def _classify_quota_scope(
@@ -160,6 +332,7 @@ def extract_safe_embedding_diagnostics(
     quota_ids: list[str] = []
     retry_delay: str | None = None
     retry_after: str | None = None
+    retry_after_seconds: float | None = None
 
     if google_err is not None:
         raw_code = getattr(google_err, "code", None)
@@ -171,7 +344,9 @@ def extract_safe_embedding_diagnostics(
                 http_status = resp_code
 
         rpc_status = _sanitize_meta_token(getattr(google_err, "status", None), max_len=64)
-        retry_after = _extract_retry_after_header(getattr(google_err, "response", None))
+        retry_after, retry_after_seconds = _extract_retry_after_seconds(
+            getattr(google_err, "response", None)
+        )
 
         details_obj = getattr(google_err, "details", None)
         if isinstance(details_obj, dict):
@@ -215,6 +390,7 @@ def extract_safe_embedding_diagnostics(
         "quota_ids": quota_ids,
         "retry_delay": retry_delay,
         "retry_after": retry_after,
+        "retry_after_seconds": retry_after_seconds,
         "exception_chain": "->".join(chain_classes) if chain_classes else type(exc).__name__,
         "batch_index": ctx.get("batch_index"),
         "batch_count": ctx.get("batch_count"),
@@ -297,7 +473,7 @@ def create_gemini_embeddings_client(
 
 
 class EmbeddingService:
-    """Generates normalized vector embeddings with batching, deduplication, and retries."""
+    """Generates normalized vector embeddings with batching, deduplication, pacing, and retries."""
 
     def __init__(
         self,
@@ -305,11 +481,21 @@ class EmbeddingService:
         batch_size: int | None = None,
         document_client: EmbeddingClient | None = None,
         query_client: EmbeddingClient | None = None,
+        rate_limiter: SharedEmbeddingRateLimiter | None = None,
+        retry_wait: GoogleDirectedRetryWait | None = None,
     ) -> None:
         self.model_name = (model_name or settings.GEMINI_EMBEDDING_MODEL).strip()
         self.batch_size = batch_size or settings.EMBEDDING_BATCH_SIZE
         self._document_client = document_client
         self._query_client = query_client
+        self._rate_limiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else get_shared_embedding_rate_limiter()
+        )
+        self._retry_wait = (
+            retry_wait if retry_wait is not None else GoogleDirectedRetryWait()
+        )
 
     def _get_document_client(self) -> EmbeddingClient:
         if self._document_client is None:
@@ -327,25 +513,94 @@ class EmbeddingService:
             )
         return self._query_client
 
-    @retry(
-        retry=retry_if_exception(_is_transient_api_error),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=1, min=1, max=8),
-        reraise=True,
-    )
+    def _run_with_pacing_and_retry(
+        self,
+        operation: str,
+        fn: Callable[[], Any],
+    ) -> Any:
+        """Acquire shared rate limiter per attempt and honor Google-directed retry delays."""
+        max_attempts = max(1, int(settings.EMBEDDING_MAX_RETRY_ATTEMPTS))
+
+        def _before_sleep(retry_state: RetryCallState) -> None:
+            exc = retry_state.outcome.exception() if retry_state.outcome else None
+            diag = (
+                extract_safe_embedding_diagnostics(exc, context={"model": self.model_name})
+                if exc is not None
+                else {"quota_scope": "unknown"}
+            )
+            wait_seconds, wait_source = self._retry_wait.resolve_wait_with_source(
+                retry_state
+            )
+            logger.info(
+                "gemini_embedding_retry_scheduled operation=%s model=%s attempt=%s "
+                "max_attempts=%s wait_seconds=%.2f wait_source=%s quota_scope=%s",
+                operation,
+                self.model_name,
+                retry_state.attempt_number,
+                max_attempts,
+                wait_seconds,
+                wait_source,
+                diag.get("quota_scope", "unknown"),
+            )
+
+        retrying = Retrying(
+            retry=retry_if_exception(_is_transient_api_error),
+            stop=stop_after_attempt(max_attempts),
+            wait=self._retry_wait,
+            sleep=tenacity.nap.sleep,
+            before_sleep=_before_sleep,
+            reraise=True,
+        )
+
+        def _paced_attempt() -> Any:
+            self._rate_limiter.acquire()
+            return fn()
+
+        return retrying(_paced_attempt)
+
     def _embed_batch_with_retry(self, texts: list[str]) -> list[list[float]]:
         client = self._get_document_client()
-        return client.embed_documents(texts)
+        return self._run_with_pacing_and_retry(
+            "embed_documents",
+            lambda: client.embed_documents(texts),
+        )
 
-    @retry(
-        retry=retry_if_exception(_is_transient_api_error),
-        stop=stop_after_attempt(4),
-        wait=wait_exponential(multiplier=1, min=1, max=8),
-        reraise=True,
-    )
     def _embed_query_with_retry(self, query: str) -> list[float]:
         client = self._get_query_client()
-        return client.embed_query(query)
+        return self._run_with_pacing_and_retry(
+            "embed_query",
+            lambda: client.embed_query(query),
+        )
+
+    def _plan_document_batches(
+        self,
+        unique_missing: list[tuple[str, str]],
+    ) -> list[list[tuple[str, str]]]:
+        """Partition unique chunks into bounded batches aligned with SDK HTTP request slices."""
+        raw_batches: list[list[tuple[str, str]]] = [
+            unique_missing[start : start + self.batch_size]
+            for start in range(0, len(unique_missing), self.batch_size)
+        ]
+        client = self._get_document_client()
+        if not isinstance(client, GoogleGenerativeAIEmbeddings):
+            return raw_batches
+
+        # Align batch boundaries with GoogleGenerativeAIEmbeddings._prepare_batches so
+        # every planned batch produces a single HTTP batchEmbedContents call guarded
+        # independently by the shared rate limiter.
+        aligned: list[list[tuple[str, str]]] = []
+        for batch in raw_batches:
+            chunk_texts = [text for _digest, text in batch]
+            sdk_slices = GoogleGenerativeAIEmbeddings._prepare_batches(
+                chunk_texts,
+                batch_size=len(chunk_texts),
+            )
+            cursor = 0
+            for sub_texts in sdk_slices:
+                sub_len = len(sub_texts)
+                aligned.append(batch[cursor : cursor + sub_len])
+                cursor += sub_len
+        return aligned
 
     def embed_texts(
         self,
@@ -365,13 +620,12 @@ class EmbeddingService:
                 missing_indices_by_hash[digest] = text
 
         unique_missing = list(missing_indices_by_hash.items())
-        batch_count = (
-            (len(unique_missing) + self.batch_size - 1) // self.batch_size
-            if unique_missing
-            else 0
-        )
-        for batch_idx, start in enumerate(range(0, len(unique_missing), self.batch_size), start=1):
-            batch = unique_missing[start : start + self.batch_size]
+        if not unique_missing:
+            return [hash_cache[digest] for digest in hashes]
+
+        planned_batches = self._plan_document_batches(unique_missing)
+        batch_count = len(planned_batches)
+        for batch_idx, batch in enumerate(planned_batches, start=1):
             batch_hashes = [item[0] for item in batch]
             batch_texts = [item[1] for item in batch]
             try:

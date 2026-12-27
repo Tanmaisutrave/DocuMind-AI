@@ -127,6 +127,9 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = Field(default=1000, ge=100, le=8000)
     CHUNK_OVERLAP: int = Field(default=200, ge=0, le=2000)
     EMBEDDING_BATCH_SIZE: int = Field(default=32, ge=1, le=250)
+    EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS: float = Field(default=1.0, ge=0.0, le=60.0)
+    EMBEDDING_MAX_RETRY_WAIT_SECONDS: float = Field(default=60.0, ge=1.0, le=120.0)
+    EMBEDDING_MAX_RETRY_ATTEMPTS: int = Field(default=4, ge=1, le=8)
 
     # RAG question-answering configuration
     RAG_TOP_K: int = Field(default=5, ge=1, le=20)
