@@ -22,6 +22,7 @@ from app.services.embedding_service import (
     EmbeddingService,
     GoogleDirectedRetryWait,
     SharedEmbeddingRateLimiter,
+    create_gemini_embeddings_client,
     get_shared_embedding_rate_limiter,
 )
 from app.services.indexing_service import index_document
@@ -525,3 +526,215 @@ def test_sdk_subbatch_planning_aligns_http_requests_with_shared_limiter(
     # N SDK HTTP requests require N-1 pacing sleeps across the shared limiter
     assert len(vclock.sleeps) == len(sdk_slices) - 1
     assert all(s == 1.0 for s in vclock.sleeps)
+
+
+def test_audit_a_delayed_thread_cannot_reorder_or_violate_dispatch_spacing() -> None:
+    """Deliberate delay on one thread cannot let another thread violate pacing or overtake.
+
+    Also verifies the limiter lock is NOT held across the slow HTTP network call itself.
+    """
+    sim_lock = threading.Lock()
+    sim_now = 100.0
+    thread_b_can_race = threading.Event()
+    thread_b_waiting_on_limiter = threading.Event()
+    thread_a_in_http = threading.Event()
+    allow_thread_a_http_finish = threading.Event()
+    sleeps: list[float] = []
+    injected_delay_once = False
+
+    def clock() -> float:
+        with sim_lock:
+            return sim_now
+
+    def sleep_fn(seconds: float) -> None:
+        nonlocal sim_now, injected_delay_once
+        should_delay = False
+        with sim_lock:
+            sleeps.append(seconds)
+            if not injected_delay_once and seconds > 0.0:
+                injected_delay_once = True
+                should_delay = True
+            else:
+                sim_now += seconds
+
+        if should_delay:
+            # Trigger Thread B while Thread A is delayed inside its pacing slot
+            thread_b_can_race.set()
+            # Give Thread B wall-clock opportunity to enter acquire() and contend for _lock
+            threading.Event().wait(0.05)
+            with sim_lock:
+                # Thread A suffers a +0.5s scheduler overshoot past its 1.0s sleep
+                sim_now += seconds + 0.5
+
+    limiter = SharedEmbeddingRateLimiter(
+        min_interval_seconds=1.0,
+        clock=clock,
+        sleep_fn=sleep_fn,
+    )
+
+    # Prime initial dispatch at t=100.0
+    assert limiter.acquire() == 0.0
+
+    dispatch_times: dict[str, float] = {}
+    thread_b_started_before_a_http_done = False
+
+    def worker_a() -> None:
+        nonlocal sim_now
+        limiter.acquire()
+        with sim_lock:
+            dispatch_times["A"] = sim_now
+        thread_a_in_http.set()
+        # Simulate slow network I/O outside limiter lock
+        allow_thread_a_http_finish.wait(timeout=2.0)
+
+    def worker_b() -> None:
+        nonlocal thread_b_started_before_a_http_done
+        thread_b_can_race.wait(timeout=2.0)
+        thread_b_waiting_on_limiter.set()
+        limiter.acquire()
+        with sim_lock:
+            dispatch_times["B"] = sim_now
+        # Verify Thread B dispatched while Thread A was still blocked in slow HTTP I/O
+        if thread_a_in_http.is_set() and not allow_thread_a_http_finish.is_set():
+            thread_b_started_before_a_http_done = True
+        allow_thread_a_http_finish.set()
+
+    t_a = threading.Thread(target=worker_a)
+    t_b = threading.Thread(target=worker_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=3.0)
+    t_b.join(timeout=3.0)
+
+    assert dispatch_times["A"] == 101.5
+    assert dispatch_times["B"] == 102.5
+    assert dispatch_times["B"] - dispatch_times["A"] >= 1.0 - 1e-9
+    assert thread_b_started_before_a_http_done is True
+
+
+def test_audit_b_sdk_single_attempt_on_429_and_tenacity_sole_retry_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify google-genai client has retry_options=None (1 attempt) and Tenacity owns retries."""
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
+    prod_sdk = create_gemini_embeddings_client(task_type="RETRIEVAL_DOCUMENT")
+    assert prod_sdk.client._api_client._http_options.retry_options is None
+    assert prod_sdk.client._api_client._retry.stop.max_attempt_number == 1
+    assert prod_sdk.client._api_client._async_retry.stop.max_attempt_number == 1
+
+    http_hits = 0
+
+    def mock_429_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal http_hits
+        http_hits += 1
+        return httpx.Response(
+            status_code=429,
+            headers={"Retry-After": "47"},
+            json={
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Quota exceeded",
+                    "details": [
+                        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "47s"}
+                    ],
+                }
+            },
+        )
+
+    sdk_with_mock_http = GoogleGenerativeAIEmbeddings(
+        model="gemini-embedding-001",
+        api_key="fixture-nonreal-gemini-token-012345",
+        task_type="RETRIEVAL_DOCUMENT",
+        client_args={"transport": httpx.MockTransport(mock_429_handler), "timeout": 45.0},
+    )
+
+    # 1) Direct SDK call fails after strictly 1 HTTP attempt (no SDK retry on 429)
+    with pytest.raises(GoogleGenerativeAIError):
+        sdk_with_mock_http.embed_documents(["probe"])
+    assert http_hits == 1
+
+    # 2) Through EmbeddingService: Tenacity performs 4 attempts -> 4 HTTP requests & exact 47s waits
+    http_hits = 0
+    waits: list[float] = []
+    acquire_calls = 0
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: waits.append(float(s)))
+    monkeypatch.setattr(settings, "EMBEDDING_MAX_RETRY_ATTEMPTS", 4)
+    monkeypatch.setattr(settings, "EMBEDDING_MAX_RETRY_WAIT_SECONDS", 60.0)
+
+    limiter = SharedEmbeddingRateLimiter(min_interval_seconds=0.0)
+    orig_acquire = limiter.acquire
+
+    def counted_acquire() -> float:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        return orig_acquire()
+
+    monkeypatch.setattr(limiter, "acquire", counted_acquire)
+
+    svc = EmbeddingService(
+        batch_size=32,
+        document_client=sdk_with_mock_http,
+        rate_limiter=limiter,
+    )
+    with pytest.raises(AppException) as exc_info:
+        svc.embed_texts(["probe retry ownership"])
+
+    assert exc_info.value.status_code == 429
+    assert http_hits == 4
+    assert acquire_calls == 4
+    # Exact 47.0s on each retry (never shortened by jitter)
+    assert waits == [47.0, 47.0, 47.0]
+
+
+def test_audit_c_sdk_subbatch_mock_transport_and_prepare_batches_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real HTTP transport confirms 1 HTTP request per paced sub-batch and safe fallback if SDK changes."""
+    http_batch_sizes: list[int] = []
+
+    def ok_transport(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        body = _json.loads(request.content.decode("utf-8"))
+        req_items = body.get("requests", [])
+        http_batch_sizes.append(len(req_items))
+        return httpx.Response(
+            status_code=200,
+            json={"embeddings": [{"values": [0.6, 0.8]} for _ in req_items]},
+        )
+
+    sdk_client = GoogleGenerativeAIEmbeddings(
+        model="gemini-embedding-001",
+        api_key="fixture-nonreal-gemini-token-012345",
+        task_type="RETRIEVAL_DOCUMENT",
+        client_args={"transport": httpx.MockTransport(ok_transport), "timeout": 45.0},
+    )
+
+    dense_chunk = " ".join(f"tok{i}" for i in range(400))
+    texts = [f"{dense_chunk} item{n}" for n in range(30)]
+    expected_slices = GoogleGenerativeAIEmbeddings._prepare_batches(texts, batch_size=len(texts))
+    assert len(expected_slices) >= 2
+
+    vclock = _VirtualClock(start=300.0)
+    limiter = SharedEmbeddingRateLimiter(
+        min_interval_seconds=1.0,
+        clock=vclock.clock,
+        sleep_fn=vclock.sleep,
+    )
+    svc = EmbeddingService(batch_size=32, document_client=sdk_client, rate_limiter=limiter)
+    vectors = svc.embed_texts(texts)
+
+    assert len(vectors) == 30
+    assert http_batch_sizes == [len(s) for s in expected_slices]
+    assert len(vclock.sleeps) == len(expected_slices) - 1
+
+    # Verify graceful fallback if private _prepare_batches changes or breaks
+    monkeypatch.setattr(
+        GoogleGenerativeAIEmbeddings,
+        "_prepare_batches",
+        staticmethod(lambda *_a, **_kw: [["unexpected-mismatch"]]),
+    )
+    planned_fallback = svc._plan_document_batches([(f"h{i}", f"text{i}") for i in range(5)])
+    assert len(planned_fallback) == 1
+    assert len(planned_fallback[0]) == 5

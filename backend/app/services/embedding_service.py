@@ -50,10 +50,17 @@ class EmbeddingClient(Protocol):
 class SharedEmbeddingRateLimiter:
     """Thread-safe, process-local request pacer for Gemini embedding HTTP calls.
 
-    Coordinates request start spacing across all EmbeddingService callers (both
-    document indexing batches and search query embeddings) within one Python
-    worker process. Multi-worker deployments require an external distributed rate
-    limiter (such as Redis) to coordinate across separate OS processes.
+    Synchronization boundary: ``acquire()`` serializes pacing waits and commits
+    ``_last_dispatch_at`` under ``_lock``, releasing ``_lock`` immediately
+    before the caller executes the HTTP request. Because the lock is NOT held
+    across the HTTP socket round-trip, slow API responses do not stall other
+    callers' intervals while concurrent threads cannot overtake delayed waiters
+    inside the limiter.
+
+    Guarantee & limitation: guarantees ``>= min_interval_seconds`` between
+    adjacent ``acquire()`` exits within one Python process (subject to residual
+    microsecond OS scheduling between ``acquire()`` return and ``httpx`` write).
+    Multi-worker deployments require an external distributed coordinator (e.g., Redis).
     """
 
     def __init__(
@@ -63,7 +70,7 @@ class SharedEmbeddingRateLimiter:
         sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._next_allowed_at: float | None = None
+        self._last_dispatch_at: float | None = None
         self._fixed_interval = min_interval_seconds
         self._clock: Callable[[], float] = clock or time.monotonic
         self._sleep: Callable[[float], None] = sleep_fn or time.sleep
@@ -75,35 +82,40 @@ class SharedEmbeddingRateLimiter:
         return max(0.0, float(settings.EMBEDDING_MIN_REQUEST_INTERVAL_SECONDS))
 
     def reset(self) -> None:
-        """Clear scheduled request pacing state (primarily for isolated tests)."""
+        """Clear recorded dispatch timing state (primarily for isolated tests)."""
         with self._lock:
-            self._next_allowed_at = None
-
-    def _reserve_wait_seconds(self) -> float:
-        interval = self.get_min_interval_seconds()
-        if interval <= 0.0:
-            return 0.0
-        with self._lock:
-            now = self._clock()
-            scheduled_start = (
-                now if self._next_allowed_at is None else max(now, self._next_allowed_at)
-            )
-            self._next_allowed_at = scheduled_start + interval
-            return max(0.0, scheduled_start - now)
+            self._last_dispatch_at = None
 
     def acquire(self) -> float:
-        """Block outside the lock until the next paced request slot arrives."""
-        wait_seconds = self._reserve_wait_seconds()
-        if wait_seconds > 0.0:
-            self._sleep(wait_seconds)
-        return wait_seconds
+        """Wait for spacing under lock and commit dispatch time before releasing for HTTP I/O."""
+        with self._lock:
+            interval = self.get_min_interval_seconds()
+            waited = 0.0
+            if interval > 0.0 and self._last_dispatch_at is not None:
+                remaining = (self._last_dispatch_at + interval) - self._clock()
+                if remaining > 0.0:
+                    self._sleep(remaining)
+                    waited = remaining
+            self._last_dispatch_at = self._clock()
+            return waited
 
     async def acquire_async(self) -> float:
-        """Asynchronously yield outside the lock until the next paced request slot arrives."""
-        wait_seconds = self._reserve_wait_seconds()
-        if wait_seconds > 0.0:
-            await asyncio.sleep(wait_seconds)
-        return wait_seconds
+        """Asynchronously pace dispatch without holding threading.Lock across asyncio.sleep."""
+        waited = 0.0
+        while True:
+            wait_for = 0.0
+            with self._lock:
+                interval = self.get_min_interval_seconds()
+                if interval <= 0.0 or self._last_dispatch_at is None:
+                    self._last_dispatch_at = self._clock()
+                    return waited
+                remaining = (self._last_dispatch_at + interval) - self._clock()
+                if remaining <= 0.0:
+                    self._last_dispatch_at = self._clock()
+                    return waited
+                wait_for = remaining
+            await asyncio.sleep(wait_for)
+            waited += wait_for
 
 
 _SHARED_EMBEDDING_RATE_LIMITER = SharedEmbeddingRateLimiter()
@@ -582,19 +594,36 @@ class EmbeddingService:
             for start in range(0, len(unique_missing), self.batch_size)
         ]
         client = self._get_document_client()
-        if not isinstance(client, GoogleGenerativeAIEmbeddings):
+        prepare_fn = getattr(client, "_prepare_batches", None) or getattr(
+            GoogleGenerativeAIEmbeddings, "_prepare_batches", None
+        )
+        if not isinstance(client, GoogleGenerativeAIEmbeddings) or not callable(prepare_fn):
             return raw_batches
 
         # Align batch boundaries with GoogleGenerativeAIEmbeddings._prepare_batches so
         # every planned batch produces a single HTTP batchEmbedContents call guarded
-        # independently by the shared rate limiter.
+        # independently by the shared rate limiter, with safe fallback if signature differs.
         aligned: list[list[tuple[str, str]]] = []
         for batch in raw_batches:
             chunk_texts = [text for _digest, text in batch]
-            sdk_slices = GoogleGenerativeAIEmbeddings._prepare_batches(
-                chunk_texts,
-                batch_size=len(chunk_texts),
-            )
+            try:
+                sdk_slices = prepare_fn(
+                    chunk_texts,
+                    batch_size=len(chunk_texts),
+                )
+            except Exception:
+                aligned.append(batch)
+                continue
+
+            if not isinstance(sdk_slices, list) or not sdk_slices:
+                aligned.append(batch)
+                continue
+
+            flattened = [item for sub in sdk_slices if isinstance(sub, list) for item in sub]
+            if flattened != chunk_texts:
+                aligned.append(batch)
+                continue
+
             cursor = 0
             for sub_texts in sdk_slices:
                 sub_len = len(sub_texts)
