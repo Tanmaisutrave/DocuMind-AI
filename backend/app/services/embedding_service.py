@@ -11,11 +11,14 @@ import re
 import threading
 import time
 from typing import Any, Callable, Protocol, Sequence
+import weakref
 
 from fastapi import status
-from google.genai.errors import APIError as GoogleAPIError
+from google.genai.errors import APIError as GoogleAPIError, ClientError as GoogleClientError
+from google.genai.types import HttpOptions
 import httpx
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_google_genai._common import GoogleGenerativeAIError
 from tenacity import (
     RetryCallState,
     Retrying,
@@ -107,8 +110,17 @@ class SharedEmbeddingRateLimiter:
         self._lock = threading.Lock()
         self._last_dispatch_at: float | None = None
         self._fixed_interval = min_interval_seconds
-        self._clock: Callable[[], float] = clock or time.monotonic
-        self._sleep: Callable[[float], None] = sleep_fn or time.sleep
+        self._clock: Callable[[], float] | None = clock
+        self._sleep: Callable[[float], None] | None = sleep_fn
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def _do_sleep(self, seconds: float) -> None:
+        if self._sleep is not None:
+            self._sleep(seconds)
+        else:
+            time.sleep(seconds)
 
     def get_min_interval_seconds(self) -> float:
         """Return the active minimum spacing interval in seconds."""
@@ -121,17 +133,36 @@ class SharedEmbeddingRateLimiter:
         with self._lock:
             self._last_dispatch_at = None
 
-    def acquire(self) -> float:
+    def estimate_wait_seconds(self) -> float:
+        """Return the pacing wait currently required before the next HTTP dispatch."""
+        with self._lock:
+            interval = self.get_min_interval_seconds()
+            if interval <= 0.0 or self._last_dispatch_at is None:
+                return 0.0
+            return max(0.0, (self._last_dispatch_at + interval) - self._now())
+
+    def acquire(
+        self,
+        deadline_at: float | None = None,
+        min_remaining_after_wait_seconds: float = 0.0,
+    ) -> float:
         """Wait for spacing under lock and commit dispatch time before releasing for HTTP I/O."""
         with self._lock:
             interval = self.get_min_interval_seconds()
-            waited = 0.0
+            remaining_wait = 0.0
             if interval > 0.0 and self._last_dispatch_at is not None:
-                remaining = (self._last_dispatch_at + interval) - self._clock()
-                if remaining > 0.0:
-                    self._sleep(remaining)
-                    waited = remaining
-            self._last_dispatch_at = self._clock()
+                remaining_wait = max(0.0, (self._last_dispatch_at + interval) - self._now())
+            if deadline_at is not None:
+                remaining_after_wait = (deadline_at - self._now()) - remaining_wait
+                if remaining_after_wait <= max(0.0, float(min_remaining_after_wait_seconds)):
+                    raise TimeoutError(
+                        "embedding deadline exhausted before pacing and dispatch."
+                    )
+            waited = 0.0
+            if remaining_wait > 0.0:
+                self._do_sleep(remaining_wait)
+                waited = remaining_wait
+            self._last_dispatch_at = self._now()
             return waited
 
     async def acquire_async(self) -> float:
@@ -142,11 +173,11 @@ class SharedEmbeddingRateLimiter:
             with self._lock:
                 interval = self.get_min_interval_seconds()
                 if interval <= 0.0 or self._last_dispatch_at is None:
-                    self._last_dispatch_at = self._clock()
+                    self._last_dispatch_at = self._now()
                     return waited
-                remaining = (self._last_dispatch_at + interval) - self._clock()
+                remaining = (self._last_dispatch_at + interval) - self._now()
                 if remaining <= 0.0:
-                    self._last_dispatch_at = self._clock()
+                    self._last_dispatch_at = self._now()
                     return waited
                 wait_for = remaining
             await asyncio.sleep(wait_for)
@@ -162,10 +193,19 @@ def get_shared_embedding_rate_limiter() -> SharedEmbeddingRateLimiter:
 
 
 class GoogleDirectedRetryWait(wait_base):
-    """Respect Google RetryInfo.retryDelay or Retry-After; fall back to bounded jitter."""
+    """Respect Google RetryInfo.retryDelay or Retry-After; resolve jitter deterministically per attempt."""
+
+    _MAX_FALLBACK_CACHE = 32
 
     def __init__(self, max_wait_seconds: float | None = None) -> None:
         self._fixed_max_wait = max_wait_seconds
+        self._wait_cache_lock = threading.Lock()
+        self._wait_cache: weakref.WeakKeyDictionary[
+            RetryCallState, dict[tuple[int, int, float | None], tuple[float, str]]
+        ] = weakref.WeakKeyDictionary()
+        self._fallback_wait_cache: OrderedDict[
+            tuple[int, int, int, float | None], tuple[float, str]
+        ] = OrderedDict()
 
     def get_max_wait_seconds(self) -> float:
         """Return bounded maximum wait per retry attempt."""
@@ -190,8 +230,8 @@ class GoogleDirectedRetryWait(wait_base):
             return float(retry_after_secs)
         return None
 
-    def resolve_wait_with_source(self, retry_state: RetryCallState) -> tuple[float, str]:
-        """Compute bounded retry sleep duration and its decision source."""
+    def _compute_wait_with_source(self, retry_state: RetryCallState) -> tuple[float, str]:
+        """Compute bounded retry sleep duration and its decision source once."""
         max_wait = self.get_max_wait_seconds()
         exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
         if exc is not None:
@@ -214,6 +254,48 @@ class GoogleDirectedRetryWait(wait_base):
         )(retry_state)
         bounded_fallback = min(max(0.0, float(fallback)), max_wait)
         return bounded_fallback, "exponential_jitter"
+
+    def resolve_wait_with_source(self, retry_state: RetryCallState) -> tuple[float, str]:
+        """Resolve and cache retry wait per (retry_state, attempt_number, outcome) so checks/logs/sleep match."""
+        attempt_num = int(getattr(retry_state, "attempt_number", 0))
+        outcome_obj = getattr(retry_state, "outcome", None)
+        outcome_ts = getattr(retry_state, "outcome_timestamp", None)
+        attempt_key = (attempt_num, id(outcome_obj), outcome_ts)
+
+        with self._wait_cache_lock:
+            try:
+                per_state = self._wait_cache.get(retry_state)
+                if per_state is not None and attempt_key in per_state:
+                    return per_state[attempt_key]
+            except TypeError:
+                fb_key = (id(retry_state), attempt_num, id(outcome_obj), outcome_ts)
+                if fb_key in self._fallback_wait_cache:
+                    self._fallback_wait_cache.move_to_end(fb_key)
+                    return self._fallback_wait_cache[fb_key]
+
+        computed = self._compute_wait_with_source(retry_state)
+
+        with self._wait_cache_lock:
+            try:
+                per_state = self._wait_cache.get(retry_state)
+                if per_state is None:
+                    per_state = {}
+                    self._wait_cache[retry_state] = per_state
+                elif attempt_key in per_state:
+                    return per_state[attempt_key]
+                per_state[attempt_key] = computed
+                # Prune prior attempt entries on the same RetryCallState to keep memory O(1).
+                if len(per_state) > 8:
+                    for old_key in [k for k in per_state if k != attempt_key]:
+                        per_state.pop(old_key, None)
+            except TypeError:
+                fb_key = (id(retry_state), attempt_num, id(outcome_obj), outcome_ts)
+                self._fallback_wait_cache[fb_key] = computed
+                self._fallback_wait_cache.move_to_end(fb_key)
+                while len(self._fallback_wait_cache) > self._MAX_FALLBACK_CACHE:
+                    self._fallback_wait_cache.popitem(last=False)
+
+        return computed
 
     def __call__(self, retry_state: RetryCallState) -> float:
         wait_seconds, _source = self.resolve_wait_with_source(retry_state)
@@ -243,24 +325,32 @@ def _exception_chain_has_timeout(exc: BaseException) -> bool:
 
 
 class _StopWhenDeadlineInsufficient(stop_base):
-    """Stop retrying immediately when wait + next attempt would breach request deadline."""
+    """Stop retrying immediately when wait + pacing + reserve + next attempt would breach request deadline."""
 
     def __init__(
         self,
         deadline_at: float,
         wait_strategy: GoogleDirectedRetryWait,
         min_call_budget_seconds: float = 4.0,
+        rate_limiter: SharedEmbeddingRateLimiter | None = None,
+        response_reserve_seconds: float = 0.0,
     ) -> None:
         self._deadline_at = deadline_at
         self._wait_strategy = wait_strategy
         self._min_call_budget = min_call_budget_seconds
+        self._rate_limiter = rate_limiter
+        self._response_reserve = max(0.0, float(response_reserve_seconds))
 
     def __call__(self, retry_state: RetryCallState) -> bool:
         remaining = self._deadline_at - time.monotonic()
+        if (remaining - self._response_reserve) <= 1.0 or remaining <= 2.0:
+            return True
         wait_seconds, _source = self._wait_strategy.resolve_wait_with_source(retry_state)
         provider_delay = self._wait_strategy.resolve_provider_delay_seconds(retry_state)
         required_wait = max(wait_seconds, provider_delay or 0.0)
-        return (required_wait + self._min_call_budget) >= remaining
+        if self._rate_limiter is not None:
+            required_wait = max(required_wait, self._rate_limiter.estimate_wait_seconds())
+        return (required_wait + self._min_call_budget + self._response_reserve) >= remaining
 
 
 def _extract_node_http_and_rpc_status(node: BaseException) -> tuple[int | None, str | None]:
@@ -761,12 +851,18 @@ def create_gemini_embeddings_client(
         )
 
     selected_model = (model_name or settings.GEMINI_EMBEDDING_MODEL).strip()
-    return GoogleGenerativeAIEmbeddings(
+    client = GoogleGenerativeAIEmbeddings(
         model=selected_model,
         api_key=settings.GEMINI_API_KEY,
         task_type=task_type,
         client_args={"timeout": timeout_seconds},
     )
+    # Ensure google-genai BaseApiClient also receives timeout in ms (not None) so httpx enforces 45s.
+    api_client = getattr(getattr(client, "client", None), "_api_client", None)
+    http_options = getattr(api_client, "_http_options", None)
+    if http_options is not None and getattr(http_options, "timeout", None) is None:
+        http_options.timeout = max(1, int(round(float(timeout_seconds) * 1000.0)))
+    return client
 
 
 class EmbeddingService:
@@ -813,12 +909,14 @@ class EmbeddingService:
     def _run_with_pacing_and_retry(
         self,
         operation: str,
-        fn: Callable[[], Any],
+        fn: Callable[[float | None], Any],
         deadline_at: float | None = None,
+        response_reserve_seconds: float = 1.0,
     ) -> Any:
-        """Acquire shared rate limiter per attempt and honor Google-directed retry delays."""
+        """Acquire shared rate limiter per attempt, enforce deadline budget, and honor Google-directed retries."""
         max_attempts = max(1, int(settings.EMBEDDING_MAX_RETRY_ATTEMPTS))
         req_id = get_request_id()
+        reserve = max(0.0, float(response_reserve_seconds))
 
         def _before_sleep(retry_state: RetryCallState) -> None:
             exc = retry_state.outcome.exception() if retry_state.outcome else None
@@ -849,6 +947,8 @@ class EmbeddingService:
                 deadline_at=deadline_at,
                 wait_strategy=self._retry_wait,
                 min_call_budget_seconds=4.0,
+                rate_limiter=self._rate_limiter,
+                response_reserve_seconds=reserve,
             )
 
         retrying = Retrying(
@@ -861,8 +961,21 @@ class EmbeddingService:
         )
 
         def _paced_attempt() -> Any:
-            self._rate_limiter.acquire()
-            return fn()
+            effective_timeout: float | None = None
+            if deadline_at is not None:
+                min_post_wait_remaining = max(2.0, reserve + 1.0)
+                self._rate_limiter.acquire(
+                    deadline_at=deadline_at,
+                    min_remaining_after_wait_seconds=min_post_wait_remaining,
+                )
+                remaining_before = deadline_at - time.monotonic()
+                available_window = remaining_before - reserve
+                if available_window <= 1.0 or remaining_before <= 2.0:
+                    raise TimeoutError("embedding deadline exhausted before Gemini request.")
+                effective_timeout = min(DEFAULT_EMBEDDING_TIMEOUT_SECONDS, available_window)
+            else:
+                self._rate_limiter.acquire()
+            return fn(effective_timeout)
 
         return retrying(_paced_attempt)
 
@@ -870,19 +983,54 @@ class EmbeddingService:
         client = self._get_document_client()
         return self._run_with_pacing_and_retry(
             "embed_documents",
-            lambda: client.embed_documents(texts),
+            lambda _timeout: client.embed_documents(texts),
         )
 
     def _embed_query_with_retry(
         self,
         query: str,
         deadline_at: float | None = None,
+        response_reserve_seconds: float = 1.0,
     ) -> list[float]:
         client = self._get_query_client()
+
+        def _call_query(effective_timeout: float | None) -> list[float]:
+            if effective_timeout is not None and isinstance(client, GoogleGenerativeAIEmbeddings):
+                effective_task_type = client.task_type or "RETRIEVAL_QUERY"
+                config = client._build_config(
+                    task_type=effective_task_type,
+                    output_dimensionality=client.output_dimensionality,
+                )
+                timeout_ms = max(1, int(round(effective_timeout * 1000.0)))
+                server_timeout_s = max(1, int(math.floor(effective_timeout)))
+                config = config.model_copy(
+                    update={
+                        "http_options": HttpOptions(
+                            timeout=timeout_ms,
+                            headers={"X-Server-Timeout": str(server_timeout_s)},
+                        )
+                    }
+                )
+                try:
+                    result = client.client.models.embed_content(
+                        model=client.model,
+                        contents=query,
+                        config=config,
+                    )
+                except GoogleClientError as exc:
+                    msg = f"Error embedding content ({exc.status}): {exc}"
+                    raise GoogleGenerativeAIError(msg) from exc
+                except Exception as exc:
+                    msg = f"Error embedding content: {exc}"
+                    raise GoogleGenerativeAIError(msg) from exc
+                return list(result.embeddings[0].values)
+            return client.embed_query(query)
+
         return self._run_with_pacing_and_retry(
             "embed_query",
-            lambda: client.embed_query(query),
+            _call_query,
             deadline_at=deadline_at,
+            response_reserve_seconds=response_reserve_seconds,
         )
 
     def _plan_document_batches(
@@ -1000,6 +1148,7 @@ class EmbeddingService:
         query: str,
         deadline_at: float | None = None,
         use_cache: bool = True,
+        response_reserve_seconds: float = 1.0,
     ) -> list[float]:
         """Embed a single search query with TTL cache, pacing, and deadline-aware retries."""
         cleaned = query.strip()
@@ -1024,7 +1173,11 @@ class EmbeddingService:
 
         started = time.monotonic()
         try:
-            vector = self._embed_query_with_retry(cleaned, deadline_at=deadline_at)
+            vector = self._embed_query_with_retry(
+                cleaned,
+                deadline_at=deadline_at,
+                response_reserve_seconds=response_reserve_seconds,
+            )
         except AppException:
             raise
         except Exception as exc:
