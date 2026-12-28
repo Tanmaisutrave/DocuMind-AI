@@ -38,6 +38,7 @@ import {
   createSubmissionLock,
   formatChatErrorMessage,
   isDailyQuotaError,
+  prepareMessagesForRetry,
   revertCanceledChatTurn,
 } from "../utils/chatSubmitState";
 
@@ -107,6 +108,7 @@ export default function AIChatWorkspacePage() {
   const [asking, setAsking] = useState(false);
   const [chatError, setChatError] = useState("");
   const [lastFailedQuestion, setLastFailedQuestion] = useState("");
+  const [lastFailedUserId, setLastFailedUserId] = useState("");
   const submissionLockRef = useRef(null);
   if (submissionLockRef.current === null) {
     submissionLockRef.current = createSubmissionLock();
@@ -184,6 +186,7 @@ export default function AIChatWorkspacePage() {
       setLoadingMessages(true);
       setChatError("");
       setLastFailedQuestion("");
+      setLastFailedUserId("");
       try {
         const { data } = await chatApi.getSession(sessionId);
         const uiMessages = (data.messages || []).map(mapSessionMessageToUi);
@@ -328,6 +331,7 @@ export default function AIChatWorkspacePage() {
     }
     setChatError("");
     setLastFailedQuestion("");
+    setLastFailedUserId("");
     try {
       const { data } = await chatApi.createSession({});
       setSessions((prev) => [data, ...prev]);
@@ -391,10 +395,12 @@ export default function AIChatWorkspacePage() {
     setActiveCitation(citation);
   };
 
-  const handleSendQuestion = async (questionText) => {
+  const handleSendQuestion = async (questionText, options = {}) => {
     const trimmedQuestion = (questionText || "").trim();
     if (!trimmedQuestion) return;
     if (asking || !submissionLockRef.current.tryAcquire()) return;
+
+    const replaceFailedUserId = options?.replaceFailedUserId || "";
 
     if (indexedDocuments.length === 0) {
       submissionLockRef.current.release();
@@ -412,6 +418,7 @@ export default function AIChatWorkspacePage() {
 
     setChatError("");
     setLastFailedQuestion("");
+    setLastFailedUserId("");
     setAsking(true);
 
     let targetSessionId = activeSessionId;
@@ -422,7 +429,10 @@ export default function AIChatWorkspacePage() {
     const optimisticMsg = buildOptimisticUserMessage(trimmedQuestion, nowTime);
     const optimisticUserId = optimisticMsg.id;
 
-    setMessages((prev) => [...prev, optimisticMsg]);
+    setMessages((prev) => [
+      ...prepareMessagesForRetry(prev, replaceFailedUserId),
+      optimisticMsg,
+    ]);
 
     try {
       if (!targetSessionId) {
@@ -477,7 +487,13 @@ export default function AIChatWorkspacePage() {
         minute: "2-digit",
       });
       setChatError(errorMessage);
-      setLastFailedQuestion(isDailyQuotaError(err) ? "" : trimmedQuestion);
+      if (isDailyQuotaError(err)) {
+        setLastFailedQuestion("");
+        setLastFailedUserId("");
+      } else {
+        setLastFailedQuestion(trimmedQuestion);
+        setLastFailedUserId(optimisticUserId);
+      }
       setMessages((prev) =>
         applyFailedChatTurn(prev, optimisticUserId, errorMessage, errTime)
       );
@@ -1003,7 +1019,11 @@ export default function AIChatWorkspacePage() {
                     <button
                       type="button"
                       disabled={asking}
-                      onClick={() => handleSendQuestion(lastFailedQuestion)}
+                      onClick={() =>
+                        handleSendQuestion(lastFailedQuestion, {
+                          replaceFailedUserId: lastFailedUserId,
+                        })
+                      }
                       className="inline-flex items-center gap-1 rounded-full border border-red-400/60 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:bg-red-950/60 dark:text-red-200"
                     >
                       <RefreshCw className="h-3 w-3" aria-hidden="true" />

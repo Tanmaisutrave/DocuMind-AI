@@ -138,6 +138,18 @@ def _is_network_connection_error(exc: BaseException) -> bool:
     return False
 
 
+def _has_local_timeout_in_chain(exc: BaseException) -> bool:
+    """Return True if exc or its cause/context chain contains a Python/httpx timeout."""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen and len(seen) < 10:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, httpx.TimeoutException)):
+            return True
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return False
+
+
 def _map_chat_error_and_diag(
     exc: BaseException,
     context: dict[str, Any] | None = None,
@@ -147,20 +159,10 @@ def _map_chat_error_and_diag(
     http_code = diag.get("http_status")
     rpc_status = (diag.get("rpc_status") or "").upper()
     msg = str(exc).lower()
+    local_timeout_in_chain = _has_local_timeout_in_chain(exc)
 
-    if (
-        http_code == status.HTTP_429_TOO_MANY_REQUESTS
-        or rpc_status == "RESOURCE_EXHAUSTED"
-        or (
-            http_code is None
-            and (
-                "429" in msg
-                or "rate limit" in msg
-                or "resource_exhausted" in msg
-                or "quota" in msg
-            )
-        )
-    ):
+    # 1. Explicit HTTP status codes always take precedence over RPC or message substrings.
+    if http_code == status.HTTP_429_TOO_MANY_REQUESTS:
         if is_daily_quota_exhausted(diag):
             diag["error_category"] = "daily_quota_exceeded"
             classified = AppException(
@@ -176,18 +178,145 @@ def _map_chat_error_and_diag(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 code="chat_rate_limited",
             )
-    elif (
-        http_code in (401, 403)
-        or rpc_status in ("UNAUTHENTICATED", "PERMISSION_DENIED")
-        or (
-            http_code is None
-            and (
-                "api key" in msg
-                or "401" in msg
-                or "403" in msg
-                or "permission_denied" in msg
-                or "unauthenticated" in msg
+    elif http_code in (401, 403):
+        diag["error_category"] = "auth_failed"
+        classified = AppException(
+            message="Gemini API authentication failed. Verify GEMINI_API_KEY in backend/.env.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_auth_failed",
+        )
+    elif http_code in (400, 404, 422):
+        diag["error_category"] = "invalid_request"
+        classified = AppException(
+            message="Gemini chat request rejected due to invalid configuration or model.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_invalid_request",
+        )
+    elif http_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+        diag["error_category"] = "upstream_unavailable"
+        classified = AppException(
+            message="Gemini AI is temporarily unavailable due to high upstream demand. Please retry in a moment.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_upstream_unavailable",
+        )
+    elif http_code == status.HTTP_502_BAD_GATEWAY:
+        diag["error_category"] = "upstream_bad_gateway"
+        classified = AppException(
+            message="Gemini AI encountered a temporary upstream gateway error (502). Please retry shortly.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_upstream_bad_gateway",
+        )
+    elif http_code == status.HTTP_504_GATEWAY_TIMEOUT:
+        diag["error_category"] = "upstream_deadline_exceeded"
+        classified = AppException(
+            message="The Gemini AI request timed out while waiting for a response. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="chat_timeout",
+        )
+    elif http_code == status.HTTP_408_REQUEST_TIMEOUT:
+        diag["error_category"] = "request_timeout"
+        classified = AppException(
+            message="The Gemini AI request timed out while waiting for a response. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="chat_timeout",
+        )
+    elif http_code == status.HTTP_500_INTERNAL_SERVER_ERROR:
+        diag["error_category"] = "upstream_internal_error"
+        classified = AppException(
+            message="Gemini AI experienced a temporary internal error. Please retry shortly.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_service_error",
+        )
+    # 2. Structured RPC status fallback only when HTTP status is absent.
+    elif rpc_status == "RESOURCE_EXHAUSTED":
+        if is_daily_quota_exhausted(diag):
+            diag["error_category"] = "daily_quota_exceeded"
+            classified = AppException(
+                message="Gemini's daily request quota has been reached. Please try again after the quota resets.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="chat_daily_quota_exceeded",
+                details=build_daily_quota_error_details(diag),
             )
+        else:
+            diag["error_category"] = "rate_limited"
+            classified = AppException(
+                message="Gemini chat API rate limit or quota exceeded. Please retry shortly.",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                code="chat_rate_limited",
+            )
+    elif rpc_status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+        diag["error_category"] = "auth_failed"
+        classified = AppException(
+            message="Gemini API authentication failed. Verify GEMINI_API_KEY in backend/.env.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_auth_failed",
+        )
+    elif rpc_status in ("INVALID_ARGUMENT", "NOT_FOUND", "FAILED_PRECONDITION"):
+        diag["error_category"] = "invalid_request"
+        classified = AppException(
+            message="Gemini chat request rejected due to invalid configuration or model.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_invalid_request",
+        )
+    elif rpc_status == "UNAVAILABLE":
+        diag["error_category"] = "upstream_unavailable"
+        classified = AppException(
+            message="Gemini AI is temporarily unavailable due to high upstream demand. Please retry in a moment.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_upstream_unavailable",
+        )
+    elif rpc_status == "BAD_GATEWAY":
+        diag["error_category"] = "upstream_bad_gateway"
+        classified = AppException(
+            message="Gemini AI encountered a temporary upstream gateway error (502). Please retry shortly.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="chat_upstream_bad_gateway",
+        )
+    elif rpc_status == "DEADLINE_EXCEEDED" and not local_timeout_in_chain:
+        diag["error_category"] = "upstream_deadline_exceeded"
+        classified = AppException(
+            message="The Gemini AI request timed out while waiting for a response. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="chat_timeout",
+        )
+    elif rpc_status in ("INTERNAL", "ABORTED"):
+        diag["error_category"] = "upstream_internal_error"
+        classified = AppException(
+            message="Gemini AI experienced a temporary internal error. Please retry shortly.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="chat_service_error",
+        )
+    # 3. Local transport/socket timeouts & message-string fallbacks when structured status is absent.
+    elif local_timeout_in_chain:
+        diag["error_category"] = "client_socket_timeout"
+        classified = AppException(
+            message="The Gemini AI request timed out while waiting for a response. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="chat_timeout",
+        )
+    elif (
+        http_code is None
+        and (
+            "429" in msg
+            or "rate limit" in msg
+            or "resource_exhausted" in msg
+            or "quota" in msg
+        )
+    ):
+        diag["error_category"] = "rate_limited"
+        classified = AppException(
+            message="Gemini chat API rate limit or quota exceeded. Please retry shortly.",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="chat_rate_limited",
+        )
+    elif (
+        http_code is None
+        and (
+            "api key" in msg
+            or "401" in msg
+            or "403" in msg
+            or "permission_denied" in msg
+            or "unauthenticated" in msg
         )
     ):
         diag["error_category"] = "auth_failed"
@@ -197,17 +326,13 @@ def _map_chat_error_and_diag(
             code="chat_auth_failed",
         )
     elif (
-        http_code in (400, 404, 422)
-        or rpc_status in ("INVALID_ARGUMENT", "NOT_FOUND", "FAILED_PRECONDITION")
-        or (
-            http_code is None
-            and (
-                "400" in msg
-                or "404" in msg
-                or "422" in msg
-                or "invalid_argument" in msg
-                or "failed_precondition" in msg
-            )
+        http_code is None
+        and (
+            "400" in msg
+            or "404" in msg
+            or "422" in msg
+            or "invalid_argument" in msg
+            or "failed_precondition" in msg
         )
     ):
         diag["error_category"] = "invalid_request"
@@ -216,42 +341,21 @@ def _map_chat_error_and_diag(
             status_code=status.HTTP_502_BAD_GATEWAY,
             code="chat_invalid_request",
         )
-    elif _exception_chain_has_timeout(exc):
-        is_upstream_deadline = (
-            http_code in (408, 504)
-            or rpc_status == "DEADLINE_EXCEEDED"
-            or "deadline_exceeded" in msg
-            or "504" in msg
-        )
-        diag["error_category"] = (
-            "upstream_deadline_exceeded"
-            if is_upstream_deadline
-            else "client_socket_timeout"
-        )
+    elif http_code is None and _exception_chain_has_timeout(exc):
+        diag["error_category"] = "client_socket_timeout"
         classified = AppException(
             message="The Gemini AI request timed out while waiting for a response. Please try again.",
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             code="chat_timeout",
         )
-    elif (
-        http_code == status.HTTP_503_SERVICE_UNAVAILABLE
-        or rpc_status == "UNAVAILABLE"
-        or (
-            http_code is None
-            and ("503" in msg or "unavailable" in msg or "high demand" in msg)
-        )
-    ):
+    elif http_code is None and ("503" in msg or "unavailable" in msg or "high demand" in msg):
         diag["error_category"] = "upstream_unavailable"
         classified = AppException(
             message="Gemini AI is temporarily unavailable due to high upstream demand. Please retry in a moment.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_upstream_unavailable",
         )
-    elif (
-        http_code == status.HTTP_502_BAD_GATEWAY
-        or rpc_status == "BAD_GATEWAY"
-        or (http_code is None and ("502" in msg or "bad gateway" in msg))
-    ):
+    elif http_code is None and ("502" in msg or "bad gateway" in msg):
         diag["error_category"] = "upstream_bad_gateway"
         classified = AppException(
             message="Gemini AI encountered a temporary upstream gateway error (502). Please retry shortly.",
@@ -264,13 +368,6 @@ def _map_chat_error_and_diag(
             message="Unable to reach the Gemini AI service due to a network error. Please retry shortly.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             code="chat_network_error",
-        )
-    elif http_code == status.HTTP_500_INTERNAL_SERVER_ERROR or rpc_status in ("INTERNAL", "ABORTED"):
-        diag["error_category"] = "upstream_internal_error"
-        classified = AppException(
-            message="Gemini AI experienced a temporary internal error. Please retry shortly.",
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="chat_service_error",
         )
     else:
         diag["error_category"] = "service_error"
@@ -555,6 +652,17 @@ def _is_upstream_unavailable_diag(diag: dict[str, Any], exc: BaseException) -> b
     return http_code == status.HTTP_503_SERVICE_UNAVAILABLE or rpc_status == "UNAVAILABLE"
 
 
+def _is_eligible_upstream_504(diag: dict[str, Any], exc: BaseException) -> bool:
+    """Return True strictly for Google upstream HTTP 504 (or RPC DEADLINE_EXCEEDED without HTTP status)."""
+    if diag.get("error_category") != "upstream_deadline_exceeded":
+        return False
+    http_code = diag.get("http_status")
+    rpc_status = str(diag.get("rpc_status") or "").upper()
+    if http_code is not None:
+        return http_code == status.HTTP_504_GATEWAY_TIMEOUT
+    return rpc_status == "DEADLINE_EXCEEDED" and not _has_local_timeout_in_chain(exc)
+
+
 def run_gemini_call_with_retry(
     *,
     invoke_fn: Callable[[float | None], Any],
@@ -564,12 +672,14 @@ def run_gemini_call_with_retry(
     max_attempts: int,
     deadline_at: float | None = None,
     per_call_timeout_seconds: float | None = None,
-    min_call_timeout_seconds: float = 4.0,
     min_retry_call_budget_seconds: float = 6.0,
     slow_timeout_threshold_seconds: float = 10.0,
     slow_timeout_min_remaining_seconds: float = 20.0,
     slow_unavailable_threshold_seconds: float = 18.0,
     min_unavailable_retry_budget_seconds: float = 20.0,
+    min_504_retry_attempt_seconds: float = 15.0,
+    max_slow_504_retries: int = 0,
+    response_reserve_seconds: float = 1.0,
     max_retry_wait_seconds: float = 12.0,
     batch_index: int | None = None,
     batch_count: int | None = None,
@@ -579,6 +689,7 @@ def run_gemini_call_with_retry(
     req_id = get_request_id()
     resolved_max_attempts = max(1, int(max_attempts))
     attempt_counter = 0
+    upstream_504_retries_used = 0
     last_attempt_duration_s = 0.0
     stop_reason_holder: dict[str, str | None] = {"reason": None}
     batch_label = (
@@ -595,17 +706,17 @@ def run_gemini_call_with_retry(
         )
         effective_timeout: float | None = None
         if remaining_before is not None:
-            if remaining_before <= 2.0:
+            reserve = max(0.0, float(response_reserve_seconds))
+            available_window = remaining_before - reserve
+            if available_window <= 0.0 or remaining_before <= 2.0:
                 raise TimeoutError(f"{stage} deadline exhausted before Gemini attempt.")
             configured_timeout = float(
                 per_call_timeout_seconds
                 if per_call_timeout_seconds is not None
                 else settings.GEMINI_CHAT_TIMEOUT_SECONDS
             )
-            effective_timeout = max(
-                float(min_call_timeout_seconds),
-                min(configured_timeout, remaining_before - 1.0),
-            )
+            # Never allow per-attempt timeout to exceed remaining deadline after response reserve.
+            effective_timeout = min(configured_timeout, available_window)
         elif per_call_timeout_seconds is not None:
             effective_timeout = float(per_call_timeout_seconds)
 
@@ -680,11 +791,14 @@ def run_gemini_call_with_retry(
     )
 
     def _before_sleep(retry_state: RetryCallState) -> None:
+        nonlocal upstream_504_retries_used
         exc = retry_state.outcome.exception() if retry_state.outcome else None
         if exc is not None:
             mapped_exc, diag = _map_chat_error_and_diag(
                 exc, context={"model": model_name, "operation": operation}
             )
+            if _is_eligible_upstream_504(diag, exc):
+                upstream_504_retries_used += 1
         else:
             mapped_exc = None
             diag = {"error_category": "unknown", "http_status": None, "rpc_status": None, "quota_scope": "unknown"}
@@ -724,7 +838,29 @@ def run_gemini_call_with_retry(
             def __call__(self, retry_state: RetryCallState) -> bool:
                 exc = retry_state.outcome.exception() if retry_state.outcome else None
                 remaining = deadline_at - time.monotonic()
-                if exc is not None and _exception_chain_has_timeout(exc):
+                if remaining <= 2.0 or (remaining - max(0.0, float(response_reserve_seconds))) <= 0.0:
+                    stop_reason_holder["reason"] = "stop_deadline_budget"
+                    return True
+                if exc is not None:
+                    mapped_exc, diag = _map_chat_error_and_diag(
+                        exc, context={"model": model_name, "operation": operation}
+                    )
+                    if mapped_exc.code != "chat_timeout":
+                        return False
+                    if _is_eligible_upstream_504(diag, exc) and max_slow_504_retries > 0:
+                        if upstream_504_retries_used >= max_slow_504_retries:
+                            stop_reason_holder["reason"] = "stop_504_retry_limit"
+                            return True
+                        wait_seconds, _src = wait_strategy.resolve_wait_with_source(retry_state)
+                        provider_delay = wait_strategy.resolve_provider_delay_seconds(retry_state)
+                        required_wait = max(wait_seconds, provider_delay or 0.0)
+                        usable_remaining = (
+                            remaining - required_wait - float(response_reserve_seconds)
+                        )
+                        if usable_remaining < float(min_504_retry_attempt_seconds):
+                            stop_reason_holder["reason"] = "stop_deadline_budget"
+                            return True
+                        return False
                     if (
                         last_attempt_duration_s >= slow_timeout_threshold_seconds
                         or remaining < slow_timeout_min_remaining_seconds
@@ -764,7 +900,17 @@ def run_gemini_call_with_retry(
                         required_budget = max(
                             required_budget, min_unavailable_retry_budget_seconds
                         )
-                should_stop = (required_wait + required_budget) >= remaining
+                    elif _is_eligible_upstream_504(diag, exc) and max_slow_504_retries > 0:
+                        required_budget = max(
+                            required_budget,
+                            float(min_504_retry_attempt_seconds) + float(response_reserve_seconds),
+                        )
+                reserve = max(0.0, float(response_reserve_seconds))
+                should_stop = (
+                    (remaining - reserve) <= 0.0
+                    or remaining <= 2.0
+                    or (required_wait + required_budget) >= remaining
+                )
                 if should_stop and stop_reason_holder["reason"] is None:
                     stop_reason_holder["reason"] = "stop_deadline_budget"
                 return should_stop
@@ -881,10 +1027,10 @@ class RagService:
             max_attempts=max(1, int(settings.GEMINI_CHAT_MAX_RETRY_ATTEMPTS)),
             deadline_at=deadline_at,
             per_call_timeout_seconds=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
-            min_call_timeout_seconds=5.0,
             min_retry_call_budget_seconds=6.0,
             slow_timeout_threshold_seconds=10.0,
             slow_timeout_min_remaining_seconds=20.0,
+            max_slow_504_retries=1,
             max_retry_wait_seconds=12.0,
             attempt_log_prefix="gemini_chat",
         )

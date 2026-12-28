@@ -404,7 +404,7 @@ def test_5_504_classification_with_request_id_remains_intact(
                 )
             )
 
-    assert client.calls == 1
+    assert client.calls == 2  # At most 1 bounded 504 retry before stopping
     assert exc_504.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
     assert exc_504.value.code == "chat_timeout"
     assert "error_category=upstream_deadline_exceeded" in caplog.text

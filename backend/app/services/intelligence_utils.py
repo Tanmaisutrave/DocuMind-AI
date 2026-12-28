@@ -221,7 +221,6 @@ def _invoke_with_retry(
         max_attempts=resolved_max_attempts,
         deadline_at=deadline_at,
         per_call_timeout_seconds=configured_timeout,
-        min_call_timeout_seconds=4.0,
         min_retry_call_budget_seconds=6.0,
         slow_timeout_threshold_seconds=10.0,
         slow_timeout_min_remaining_seconds=15.0,

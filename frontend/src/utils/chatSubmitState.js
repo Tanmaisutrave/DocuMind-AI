@@ -61,8 +61,18 @@ export function applyFailedChatTurn(
       timestamp,
       content: errorMessage,
       isError: true,
+      retryOfUserId: optimisticUserId,
     },
   ];
+}
+
+export function prepareMessagesForRetry(messages, failedUserId) {
+  if (!failedUserId) {
+    return messages;
+  }
+  return messages.filter(
+    (m) => m.id !== failedUserId && m.retryOfUserId !== failedUserId
+  );
 }
 
 export function revertCanceledChatTurn(messages, optimisticUserId) {

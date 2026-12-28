@@ -11,6 +11,7 @@ import {
   createSubmissionLock,
   formatChatErrorMessage,
   isDailyQuotaError,
+  prepareMessagesForRetry,
   revertCanceledChatTurn,
 } from "../src/utils/chatSubmitState.js";
 
@@ -112,6 +113,21 @@ test("14. Loading state, abort revert, and successful turn replacement work clea
   assert.equal(succeeded.length, 2);
   assert.equal(succeeded[0].id, "msg-1");
   assert.equal(succeeded[1].id, "msg-2");
+
+  // Manual retry replaces prior failed user turn + error bubble without duplicating user question
+  const failedRetryTurn = buildOptimisticUserMessage("Retry question?", "10:06 AM", 404);
+  const withFailure = applyFailedChatTurn(
+    [savedUser, savedAssistant, failedRetryTurn],
+    failedRetryTurn.id,
+    "The Gemini AI request timed out while waiting for a response. Please try again.",
+    "10:07 AM",
+    505
+  );
+  assert.equal(withFailure.length, 4);
+  const retryOptimistic = buildOptimisticUserMessage("Retry question?", "10:08 AM", 606);
+  const retriedMessages = [...prepareMessagesForRetry(withFailure, failedRetryTurn.id), retryOptimistic];
+  assert.equal(retriedMessages.length, 3);
+  assert.equal(retriedMessages.filter((m) => m.content === "Retry question?").length, 1);
 });
 
 test("15. Duplicate submission prevention blocks concurrent double-submit before releasing", () => {

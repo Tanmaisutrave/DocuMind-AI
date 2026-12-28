@@ -159,7 +159,7 @@ def test_slow_deadline_exceeded_stops_after_one_attempt_and_classifies_504(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """2 & 5. Slow (~28s) DEADLINE_EXCEEDED executes strictly 1 attempt instead of repeating for 56s."""
+    """2 & 5. Slow DEADLINE_EXCEEDED runs at most 1 bounded retry when budget allows, and 1 attempt when tight."""
     monkeypatch.setattr("tenacity.nap.time.sleep", lambda *_a, **_kw: None)
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
     monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 60.0)
@@ -223,13 +223,30 @@ def test_slow_deadline_exceeded_stops_after_one_attempt_and_classifies_504(
                 )
             )
 
-    assert attempt_count == 1
+    assert attempt_count == 2  # At most 1 bounded retry when 32s remains
     assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
     assert exc_info.value.code == "chat_timeout"
     assert "rpc_status=DEADLINE_EXCEEDED" in caplog.text
     assert "http_status=504" in caplog.text
     assert "effective_timeout_s=28.0" in caplog.text
+    assert "retry_decision=stop_504_retry_limit" in caplog.text
     assert "Check DEADLINE_EXCEEDED handling?" not in caplog.text
+
+    # With tight 40s deadline (only 12s left after 28s call), stops strictly at 1 attempt
+    attempt_count = 0
+    sim_clock["t"] = 700.0
+    monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 40.0)
+    with pytest.raises(AppException) as exc_tight:
+        asyncio.run(
+            rag.answer_question(
+                mongo_db=mongo_db,
+                question="Tight deadline 504?",
+                owner_id="user-gen-opt",
+                document_ids=[doc_id],
+            )
+        )
+    assert attempt_count == 1
+    assert exc_tight.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
 
 
 def test_fast_transient_timeout_retries_and_logs_token_counts(
