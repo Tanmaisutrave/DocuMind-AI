@@ -111,7 +111,8 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
     monkeypatch.setattr(settings, "FAISS_DIR", str(tmp_path / "faiss"))
     monkeypatch.setattr(settings, "MONGODB_URI", "")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "SUMMARY_CHAT_MODEL", None)
     yield
     clear_query_embedding_cache()
     clear_summary_map_checkpoints()
@@ -120,6 +121,9 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_default_timeouts_deadlines_and_thinking_level_separation() -> None:
     """Chat and Summary have distinct deadlines (> 28s per call) and bounded thinking_level."""
     cfg = Settings(_env_file=None)
+    assert cfg.GEMINI_CHAT_MODEL == "gemini-3.8-flash"
+    assert cfg.GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
+    assert cfg.SUMMARY_CHAT_MODEL is None
     assert cfg.GEMINI_THINKING_LEVEL == "low"
     assert cfg.SUMMARY_THINKING_LEVEL == "low"
     assert cfg.GEMINI_CHAT_TIMEOUT_SECONDS == 40.0
@@ -137,15 +141,16 @@ def test_gemini_client_applies_low_thinking_level_and_40s_45s_timeouts(
 ) -> None:
     """RagService and summary clients apply thinking_level='low' without sending X-Server-Timeout: 28."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr(settings, "GEMINI_THINKING_LEVEL", "low")
     monkeypatch.setattr(settings, "GEMINI_CHAT_TIMEOUT_SECONDS", 40.0)
     monkeypatch.setattr(settings, "SUMMARY_PER_CALL_TIMEOUT_SECONDS", 45.0)
 
-    assert supports_thinking_level("gemini-3.6-flash") is True
+    assert supports_thinking_level("gemini-3.8-flash") is True
 
     rag_client = RagService()._get_chat_client()
     assert isinstance(rag_client, ChatGoogleGenerativeAI)
+    assert rag_client.model == "gemini-3.8-flash"
     assert rag_client.timeout == 40.0
     assert rag_client.max_retries == 0
     assert rag_client.reasoning_effort == "low"
@@ -154,15 +159,27 @@ def test_gemini_client_applies_low_thinking_level_and_40s_45s_timeouts(
         request_timeout=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
         thinking_level=settings.SUMMARY_THINKING_LEVEL,
     )
-    assert active_model == "gemini-3.6-flash"
+    assert active_model == "gemini-3.8-flash"
     assert isinstance(intel_client, ChatGoogleGenerativeAI)
     assert intel_client.timeout == 45.0
     assert intel_client.max_retries == 0
     assert intel_client.reasoning_effort == "low"
 
-    # Explicit override works
+    # Separate summary model override works cleanly without changing chat model
+    monkeypatch.setattr(settings, "SUMMARY_CHAT_MODEL", "gemini-3.5-flash-lite")
+    override_client, override_model = get_or_create_chat_client(
+        model_name=settings.SUMMARY_CHAT_MODEL,
+        request_timeout=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
+        thinking_level=settings.SUMMARY_THINKING_LEVEL,
+    )
+    assert override_model == "gemini-3.5-flash-lite"
+    assert override_client.model == "gemini-3.5-flash-lite"
+    assert RagService().chat_model_name == "gemini-3.8-flash"
+
+    # Explicit override works with zero warnings
     custom = create_gemini_chat_client(thinking_level="minimal")
     assert custom.reasoning_effort == "minimal"
+    assert custom._prepare_params(None).thinking_config is not None
 
 
 def test_error_classification_distinguishes_network_socket_and_deadline_exceeded(
@@ -205,7 +222,7 @@ def test_error_classification_distinguishes_network_socket_and_deadline_exceeded
     with caplog.at_level(logging.WARNING):
         exc_net = _classify_chat_error(
             net_wrapped,
-            context={"model": "gemini-3.6-flash", "operation": "chat_completion"},
+            context={"model": "gemini-3.8-flash", "operation": "chat_completion"},
         )
     assert exc_net.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
     assert exc_net.code == "chat_network_error"
@@ -293,3 +310,31 @@ def test_summary_partial_map_checkpoint_preserves_progress_and_resets_cleanly(
     )
     assert map_calls_per_run == ["section_1", "section_2", "reduce_final"]
     assert res_regen.cached is False
+
+
+def test_summary_uses_separate_summary_chat_model_when_configured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """summarize_document uses SUMMARY_CHAT_MODEL when set while leaving GEMINI_CHAT_MODEL for chat."""
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
+    monkeypatch.setattr(settings, "SUMMARY_CHAT_MODEL", "gemini-3.5-flash-lite")
+
+    mongo_db = InMemoryAsyncMongoDatabase()
+    doc_id = _seed_doc(mongo_db, tmp_path, pages=[(1, "Concise single-page content.")], owner_id="sep-model-user")
+
+    class _SimpleSummaryClient:
+        def invoke(self, _msgs) -> AIMessage:
+            return AIMessage(content=json.dumps({"summary": "Separate model summary."}))
+
+    res = asyncio.run(
+        summarize_document(
+            mongo_db=mongo_db,
+            document_id=doc_id,
+            summary_type="brief",
+            owner_id="sep-model-user",
+            chat_client=_SimpleSummaryClient(),
+        )
+    )
+    assert res.model == "gemini-3.5-flash-lite"
+    assert RagService().chat_model_name == "gemini-3.8-flash"

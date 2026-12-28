@@ -283,7 +283,7 @@ def test_gemini_chat_timeout_rate_limit_auth_and_nested_classification(
     monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 15.0)
     timeout_chat = TimeoutChat()
     rag_timeout = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.1,
         embedding_service=embedder,
         chat_client=timeout_chat,

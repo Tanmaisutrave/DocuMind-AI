@@ -40,7 +40,7 @@ test("18. Frontend summary error formatting preserves prior summary and handles 
   const priorState = mergeSummaryResult({}, "doc-1", "detailed", {
     summary: "Existing valid cached summary.",
     cached: true,
-    model: "gemini-3.6-flash",
+    model: "gemini-3.8-flash",
   });
   // Simulated regeneration failure does not clear or overwrite prior summary
   const afterFailure = mergeSummaryResult(priorState, "doc-1", "detailed", null);

@@ -513,9 +513,14 @@ async def summarize_document(
             )
             deadline_at = started + float(settings.SUMMARY_REQUEST_DEADLINE_SECONDS)
 
+            resolved_model_name = (
+                model_name
+                if model_name is not None
+                else settings.SUMMARY_CHAT_MODEL
+            )
             client, active_model = get_or_create_chat_client(
                 chat_client=chat_client,
-                model_name=model_name,
+                model_name=resolved_model_name,
                 request_timeout=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
                 thinking_level=settings.SUMMARY_THINKING_LEVEL,
             )

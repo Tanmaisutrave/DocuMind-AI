@@ -19,7 +19,7 @@ Never commit `backend/.env` or real secrets to source control. Start from `backe
 | `MONGODB_CONNECT_TIMEOUT_MS` | `5000` | Client connection timeout (ms) |
 | `MONGODB_SERVER_SELECTION_TIMEOUT_MS` | `5000` | Server selection timeout (ms) |
 | `GEMINI_API_KEY` | Valid Google AI key | Kept strictly server-side |
-| `GEMINI_CHAT_MODEL` | `gemini-3.6-flash` | Configurable supported Gemini chat model |
+| `GEMINI_CHAT_MODEL` | `gemini-3.8-flash` | Configurable supported Gemini chat model |
 | `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Must remain consistent across existing FAISS vector indexes |
 | `FRONTEND_URL` | `https://app.example.com` | Exact HTTPS origin allowed by credentialed CORS |
 | `UPLOAD_DIR` | `storage/uploads` | Persistent non-temp directory for uploaded PDF files |

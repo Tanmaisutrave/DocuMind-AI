@@ -103,7 +103,7 @@ def test_actual_effective_http_timeout_and_server_timeout_header(
 ) -> None:
     """1. RagService Gemini client configures 28s httpx timeout and passes per-attempt deadline timeout."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr(settings, "GEMINI_CHAT_TIMEOUT_SECONDS", 28.0)
 
     rag_client = RagService()._get_chat_client()
@@ -132,7 +132,7 @@ def test_actual_effective_http_timeout_and_server_timeout_header(
         )
 
     sdk_mock_http = ChatGoogleGenerativeAI(
-        model="gemini-3.6-flash",
+        model="gemini-3.8-flash",
         api_key="fixture-nonreal-gemini-token-012345",
         max_tokens=2048,
         max_retries=0,
@@ -196,7 +196,7 @@ def test_slow_deadline_exceeded_stops_after_one_attempt_and_classifies_504(
         )
 
     sdk_504 = ChatGoogleGenerativeAI(
-        model="gemini-3.6-flash",
+        model="gemini-3.8-flash",
         api_key="fixture-nonreal-gemini-token-012345",
         max_tokens=2048,
         max_retries=0,
@@ -206,7 +206,7 @@ def test_slow_deadline_exceeded_stops_after_one_attempt_and_classifies_504(
     )
 
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.1,
         embedding_service=embedder,
         chat_client=sdk_504,
@@ -264,7 +264,7 @@ def test_fast_transient_timeout_retries_and_logs_token_counts(
             )
 
     flaky = FastFlakyChat()
-    rag = RagService(chat_model_name="gemini-3.6-flash", chat_client=flaky)
+    rag = RagService(chat_model_name="gemini-3.8-flash", chat_client=flaky)
     with caplog.at_level(logging.INFO):
         res = rag._invoke_chat_with_retry(["msg"], deadline_at=160.0)
 

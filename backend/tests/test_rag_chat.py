@@ -107,7 +107,7 @@ def rag_env(
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr(settings, "MONGODB_URI", "")
 
     fake_mongo = InMemoryAsyncMongoDatabase()
@@ -229,7 +229,7 @@ def test_rag_ask_returns_grounded_answer_and_verified_citations(
         }
     )
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.25,
         embedding_service=embedder,
         chat_client=mock_chat,
@@ -255,7 +255,7 @@ def test_rag_ask_returns_grounded_answer_and_verified_citations(
         "insufficient_context",
     }
     assert "15%" in data["answer"]
-    assert data["model"] == "gemini-3.6-flash"
+    assert data["model"] == "gemini-3.8-flash"
     assert data["insufficient_context"] is False
     assert data["retrieved_chunks_count"] >= 1
     assert len(data["citations"]) == 1
@@ -306,7 +306,7 @@ def test_rag_multi_document_and_ask_all_retrieval(
         }
     )
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.2,
         embedding_service=embedder,
         chat_client=mock_chat,
@@ -355,7 +355,7 @@ def test_rag_insufficient_context_skips_or_flags_correctly(
 
     mock_chat = MockGeminiChatClient()
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.75,
         embedding_service=embedder,
         chat_client=mock_chat,
@@ -410,7 +410,7 @@ def test_rag_handles_unindexed_invalid_and_cross_owner_documents(
     )
 
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         embedding_service=embedder,
         chat_client=MockGeminiChatClient(),
     )
@@ -484,7 +484,7 @@ def test_rag_gemini_retry_failure_and_prompt_injection_hardening(
         },
     )
     rag_retry = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.1,
         embedding_service=embedder,
         chat_client=retrying_client,
@@ -505,7 +505,7 @@ def test_rag_gemini_retry_failure_and_prompt_injection_hardening(
         permanent_error=RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
     )
     rag_limited = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.1,
         embedding_service=embedder,
         chat_client=rate_limited_client,

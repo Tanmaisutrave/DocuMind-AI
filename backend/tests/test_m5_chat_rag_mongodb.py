@@ -96,7 +96,7 @@ def m5_env(
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr(settings, "MONGODB_URI", "")
 
     yield InMemoryAsyncMongoDatabase(), upload_dir, faiss_dir
@@ -174,7 +174,7 @@ def test_m5_chat_sessions_crud_pagination_and_cascade(
     mongo_db, _, _ = m5_env
     owner_ref = {"owner_id": "owner-m5-1"}
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         embedding_service=EmbeddingService(
             model_name="gemini-embedding-001",
             document_client=M5DeterministicEmbedder(),
@@ -262,7 +262,7 @@ def test_m5_chat_sessions_crud_pagination_and_cascade(
                         "content": f"Message {idx + 1}",
                         "citations": [],
                         "document_ids": [],
-                        "model_name": None if idx % 2 == 0 else "gemini-3.6-flash",
+                        "model_name": None if idx % 2 == 0 else "gemini-3.8-flash",
                         "insufficient_context": False,
                         "created_at": same_ts,
                     }
@@ -323,7 +323,7 @@ def test_m5_send_message_persistence_ownership_and_compensation(
         }
     )
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.1,
         embedding_service=embedder,
         chat_client=chat_client,
@@ -352,7 +352,7 @@ def test_m5_send_message_persistence_ownership_and_compensation(
 
         # 2. Failure during RAG (Gemini rate limit) triggers compensating deletion of pending user message
         rag_fail = RagService(
-            chat_model_name="gemini-3.6-flash",
+            chat_model_name="gemini-3.8-flash",
             similarity_threshold=0.1,
             embedding_service=embedder,
             chat_client=M5MockChatClient(
@@ -496,7 +496,7 @@ def test_live_atlas_m5_rag_and_chat_if_configured(
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(upload_dir))
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
 
     disposable_db_name = f"documind_m5_test_{uuid4().hex[:12]}"
     assert disposable_db_name != settings.MONGODB_DB_NAME
@@ -528,7 +528,7 @@ def test_live_atlas_m5_rag_and_chat_if_configured(
             )
 
             rag = RagService(
-                chat_model_name="gemini-3.6-flash",
+                chat_model_name="gemini-3.8-flash",
                 similarity_threshold=0.1,
                 embedding_service=embedder,
                 chat_client=M5MockChatClient(

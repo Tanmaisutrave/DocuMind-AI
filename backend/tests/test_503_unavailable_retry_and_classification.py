@@ -137,7 +137,7 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
     monkeypatch.setattr(settings, "FAISS_DIR", str(tmp_path / "faiss"))
     monkeypatch.setattr(settings, "MONGODB_URI", "")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
     yield
     clear_query_embedding_cache()
     clear_summary_map_checkpoints()

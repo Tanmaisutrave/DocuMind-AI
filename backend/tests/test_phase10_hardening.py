@@ -243,7 +243,7 @@ def test_complete_20_step_authenticated_user_journey(
     monkeypatch.setattr(settings, "FAISS_DIR", str(faiss_dir))
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-placeholder-for-mock-di")
     monkeypatch.setattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
 
     fake_mongo = InMemoryAsyncMongoDatabase()
     monkeypatch.setattr(settings, "MONGODB_URI", "")
@@ -255,7 +255,7 @@ def test_complete_20_step_authenticated_user_journey(
     )
     chat_double = DeterministicE2EChatClient(fake_mongo)
     rag = RagService(
-        chat_model_name="gemini-3.6-flash",
+        chat_model_name="gemini-3.8-flash",
         similarity_threshold=0.1,
         embedding_service=embedder,
         chat_client=chat_double,

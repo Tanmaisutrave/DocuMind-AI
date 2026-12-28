@@ -14,16 +14,26 @@ from app.database.mongo import create_async_mongo_client
 
 
 def test_settings_defaults_and_validation() -> None:
-    """Settings load cleanly with configurable Gemini models and CORS normalization."""
+    """Settings load cleanly with gemini-3.8-flash default, optional SUMMARY_CHAT_MODEL, and CORS normalization."""
+    defaults = Settings(_env_file=None)
+    assert defaults.GEMINI_CHAT_MODEL == "gemini-3.8-flash"
+    assert defaults.GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
+    assert defaults.SUMMARY_CHAT_MODEL is None
+
     cfg = Settings(
         FRONTEND_URL="http://localhost:5173/",
-        GEMINI_CHAT_MODEL="gemini-3.6-flash",
+        GEMINI_CHAT_MODEL="gemini-3.8-flash",
         GEMINI_EMBEDDING_MODEL="gemini-embedding-001",
+        SUMMARY_CHAT_MODEL="gemini-3.8-flash",
     )
     assert cfg.FRONTEND_URL == "http://localhost:5173"
     assert "http://localhost:5173" in cfg.cors_origins
-    assert cfg.GEMINI_CHAT_MODEL == "gemini-3.6-flash"
+    assert cfg.GEMINI_CHAT_MODEL == "gemini-3.8-flash"
     assert cfg.GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
+    assert cfg.SUMMARY_CHAT_MODEL == "gemini-3.8-flash"
+
+    blank_summary_cfg = Settings(SUMMARY_CHAT_MODEL="   ")
+    assert blank_summary_cfg.SUMMARY_CHAT_MODEL is None
 
 
 def test_password_hashing_and_verification() -> None:

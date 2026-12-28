@@ -220,7 +220,7 @@ def test_live_gemini_embeddings_indexing_search_and_rag(
             assert emb_model == settings.GEMINI_EMBEDDING_MODEL
             assert hits and hits[0].page_number == 2
 
-            # 4. Grounded RAG Q&A with verified citations (gemini-3.6-flash)
+            # 4. Grounded RAG Q&A with verified citations (gemini-3.8-flash)
             rag = RagService(chat_model_name=settings.GEMINI_CHAT_MODEL)
             ans = await rag.answer_question(
                 mongo_db=db,

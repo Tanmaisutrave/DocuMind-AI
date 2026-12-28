@@ -61,11 +61,11 @@ def test_p13b_chat_and_intelligence_client_token_limits(
 ) -> None:
     """Intelligence uses full GEMINI_MAX_OUTPUT_TOKENS while RAG caps concisely."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr(settings, "GEMINI_MAX_OUTPUT_TOKENS", 4096)
 
     intel_client, active_model = get_or_create_chat_client()
-    assert active_model == "gemini-3.6-flash"
+    assert active_model == "gemini-3.8-flash"
     assert intel_client.max_output_tokens == 4096
 
     rag_client = RagService()._get_chat_client()
@@ -87,7 +87,7 @@ def test_p13b_chat_client_disables_stacked_sdk_retries_and_sets_timeout(
 ) -> None:
     """ChatGoogleGenerativeAI uses max_retries=0 and 45s timeout so Tenacity owns retries."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
-    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "GEMINI_CHAT_MODEL", "gemini-3.8-flash")
 
     client = create_gemini_chat_client()
     assert client.max_retries == 0
@@ -208,16 +208,16 @@ def test_p13b_embedding_clients_use_45s_timeout_and_separate_task_types(
 def test_p13b_fixed_sampling_model_skips_temperature_without_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """gemini-3.6-flash avoids custom temperature & emits no UserWarning; 2.5 keeps temperature."""
+    """gemini-3.8-flash avoids custom temperature & emits no UserWarning; 2.5 keeps temperature."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "fixture-nonreal-gemini-token-012345")
 
-    assert is_fixed_sampling_model("gemini-3.6-flash") is True
-    assert is_fixed_sampling_model("models/gemini-3.6-flash") is True
+    assert is_fixed_sampling_model("gemini-3.8-flash") is True
+    assert is_fixed_sampling_model("models/gemini-3.8-flash") is True
     assert is_fixed_sampling_model("gemini-2.5-flash") is False
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        fixed_client = create_gemini_chat_client(model_name="gemini-3.6-flash")
+        fixed_client = create_gemini_chat_client(model_name="gemini-3.8-flash")
         assert fixed_client.temperature is None
         fixed_client._prepare_request([HumanMessage(content="test")])
 

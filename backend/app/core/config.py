@@ -95,7 +95,7 @@ class Settings(BaseSettings):
 
     # Google Gemini configuration (verified supported model identifiers)
     GEMINI_API_KEY: str = ""
-    GEMINI_CHAT_MODEL: str = "gemini-3.6-flash"
+    GEMINI_CHAT_MODEL: str = "gemini-3.8-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_MAX_OUTPUT_TOKENS: int = Field(default=4096, ge=256, le=65536)
     GEMINI_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] | None = "low"
@@ -142,6 +142,7 @@ class Settings(BaseSettings):
     RAG_REQUEST_DEADLINE_SECONDS: float = Field(default=70.0, ge=15.0, le=180.0)
 
     # Whole-document summarization configuration
+    SUMMARY_CHAT_MODEL: str | None = None
     SUMMARY_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] | None = "low"
     SUMMARY_REQUEST_DEADLINE_SECONDS: float = Field(default=150.0, ge=15.0, le=300.0)
     SUMMARY_PER_CALL_TIMEOUT_SECONDS: float = Field(default=45.0, ge=5.0, le=120.0)
@@ -176,6 +177,15 @@ class Settings(BaseSettings):
         if not cleaned:
             raise ValueError("Gemini model identifier must not be empty.")
         return cleaned
+
+    @field_validator("SUMMARY_CHAT_MODEL")
+    @classmethod
+    def normalize_optional_summary_model(cls, value: str | None) -> str | None:
+        """Allow None/blank (falls back to GEMINI_CHAT_MODEL) or strip explicit summary model."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("FRONTEND_URL")
     @classmethod
