@@ -296,10 +296,11 @@ def _classify_chat_error(
         stage = str(ctx.get("stage") or "gemini_chat")
         duration_ms = ctx.get("duration_ms")
         logger.warning(
-            "gemini_chat_failed request_id=%s stage=%s operation=%s model=%s app_code=%s "
+            "gemini_chat_failed request_id=%s goog_request_id=%s stage=%s operation=%s model=%s app_code=%s "
             "error_category=%s http_status=%s rpc_status=%s quota_scope=%s retry_delay=%s "
             "retry_after=%s exception_chain=%s duration_ms=%s",
             req_id,
+            diag.get("goog_request_id") or "none",
             stage,
             diag["operation"],
             diag["model"],
@@ -545,6 +546,15 @@ def _map_citations(
     ]
 
 
+def _is_upstream_unavailable_diag(diag: dict[str, Any], exc: BaseException) -> bool:
+    """Return True when the failure represents temporary upstream 503/UNAVAILABLE overload."""
+    if diag.get("error_category") == "upstream_unavailable":
+        return True
+    http_code = diag.get("http_status")
+    rpc_status = str(diag.get("rpc_status") or "").upper()
+    return http_code == status.HTTP_503_SERVICE_UNAVAILABLE or rpc_status == "UNAVAILABLE"
+
+
 def run_gemini_call_with_retry(
     *,
     invoke_fn: Callable[[float | None], Any],
@@ -558,6 +568,8 @@ def run_gemini_call_with_retry(
     min_retry_call_budget_seconds: float = 6.0,
     slow_timeout_threshold_seconds: float = 10.0,
     slow_timeout_min_remaining_seconds: float = 20.0,
+    slow_unavailable_threshold_seconds: float = 18.0,
+    min_unavailable_retry_budget_seconds: float = 20.0,
     max_retry_wait_seconds: float = 12.0,
     batch_index: int | None = None,
     batch_count: int | None = None,
@@ -611,12 +623,13 @@ def run_gemini_call_with_retry(
                 context={"model": model_name, "operation": operation},
             )
             logger.info(
-                "%s_attempt_failed request_id=%s stage=%s operation=%s%s "
+                "%s_attempt_failed request_id=%s goog_request_id=%s stage=%s operation=%s%s "
                 "attempt=%s max_attempts=%s model=%s effective_timeout_s=%s "
                 "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
                 "http_status=%s rpc_status=%s error_category=%s provider_classification=%s",
                 attempt_log_prefix,
                 req_id,
+                diag.get("goog_request_id") or "none",
                 stage,
                 operation,
                 batch_label,
@@ -680,11 +693,12 @@ def run_gemini_call_with_retry(
             (deadline_at - time.monotonic()) if deadline_at is not None else None
         )
         logger.warning(
-            "gemini_retry_decision request_id=%s stage=%s operation=%s%s "
+            "gemini_retry_decision request_id=%s goog_request_id=%s stage=%s operation=%s%s "
             "model=%s attempt=%s next_attempt=%s max_attempts=%s retry_decision=retry "
             "retry_reason=%s app_code=%s http_status=%s rpc_status=%s delay_seconds=%.2f "
             "wait_source=%s quota_scope=%s remaining_deadline_s=%s",
             req_id,
+            diag.get("goog_request_id") or "none",
             stage,
             operation,
             batch_label,
@@ -719,9 +733,38 @@ def run_gemini_call_with_retry(
                         return True
                 return False
 
+        class _StopOnSlowUpstreamUnavailable(stop_base):
+            def __call__(self, retry_state: RetryCallState) -> bool:
+                exc = retry_state.outcome.exception() if retry_state.outcome else None
+                if exc is None:
+                    return False
+                mapped_exc, diag = _map_chat_error_and_diag(
+                    exc, context={"model": model_name, "operation": operation}
+                )
+                if _is_upstream_unavailable_diag(diag, exc) and (
+                    last_attempt_duration_s >= slow_unavailable_threshold_seconds
+                ):
+                    stop_reason_holder["reason"] = "stop_slow_unavailable"
+                    return True
+                return False
+
         class _TrackDeadlineStop(_StopWhenDeadlineInsufficient):
             def __call__(self, retry_state: RetryCallState) -> bool:
-                should_stop = super().__call__(retry_state)
+                exc = retry_state.outcome.exception() if retry_state.outcome else None
+                remaining = deadline_at - time.monotonic()
+                wait_seconds, _source = self._wait_strategy.resolve_wait_with_source(retry_state)
+                provider_delay = self._wait_strategy.resolve_provider_delay_seconds(retry_state)
+                required_wait = max(wait_seconds, provider_delay or 0.0)
+                required_budget = self._min_call_budget
+                if exc is not None:
+                    _, diag = _map_chat_error_and_diag(
+                        exc, context={"model": model_name, "operation": operation}
+                    )
+                    if _is_upstream_unavailable_diag(diag, exc):
+                        required_budget = max(
+                            required_budget, min_unavailable_retry_budget_seconds
+                        )
+                should_stop = (required_wait + required_budget) >= remaining
                 if should_stop and stop_reason_holder["reason"] is None:
                     stop_reason_holder["reason"] = "stop_deadline_budget"
                 return should_stop
@@ -729,6 +772,7 @@ def run_gemini_call_with_retry(
         stop_strategy = (
             stop_after_attempt(resolved_max_attempts)
             | _StopOnSlowTimeout()
+            | _StopOnSlowUpstreamUnavailable()
             | _TrackDeadlineStop(
                 deadline_at=deadline_at,
                 wait_strategy=wait_strategy,
@@ -764,11 +808,12 @@ def run_gemini_call_with_retry(
             (deadline_at - time.monotonic()) if deadline_at is not None else None
         )
         logger.warning(
-            "gemini_retry_decision request_id=%s stage=%s operation=%s%s "
+            "gemini_retry_decision request_id=%s goog_request_id=%s stage=%s operation=%s%s "
             "model=%s attempt=%s max_attempts=%s retry_decision=%s "
             "retry_reason=%s app_code=%s http_status=%s rpc_status=%s "
             "remaining_deadline_s=%s final_outcome=failed",
             req_id,
+            diag.get("goog_request_id") or "none",
             stage,
             operation,
             batch_label,

@@ -61,6 +61,14 @@ test("13. Frontend chat error handling preserves user message and never shows fa
     formatChatErrorMessage({ code: "chat_upstream_bad_gateway", status: 502 }),
     /unavailable|demand|gateway/i
   );
+  assert.equal(
+    formatChatErrorMessage({
+      code: "chat_timeout",
+      status: 504,
+      message: "The Gemini AI request timed out while waiting for a response. Please try again.",
+    }),
+    "The Gemini AI request timed out while waiting for a response. Please try again."
+  );
 
   // Daily quota (RPD) displays clear message + optional accurate reset time without inventing one
   const rpdWithReset = formatChatErrorMessage({

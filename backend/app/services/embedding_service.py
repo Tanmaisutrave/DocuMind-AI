@@ -468,25 +468,43 @@ def _parse_retry_delay_seconds(raw_value: Any) -> float | None:
     return seconds if math.isfinite(seconds) and seconds >= 0.0 else None
 
 
+def _get_header_case_insensitive(response: Any, header_name: str) -> str | None:
+    """Safely read a single whitelisted response header case-insensitively."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    target = header_name.lower()
+    try:
+        raw = headers.get(target)
+        if raw is None and hasattr(headers, "items"):
+            for key, val in headers.items():
+                if isinstance(key, str) and key.lower() == target:
+                    raw = val
+                    break
+        if raw is None:
+            return None
+        raw_str = str(raw).strip()
+        return raw_str or None
+    except Exception:
+        return None
+
+
+def _extract_goog_request_id(response: Any) -> str | None:
+    """Extract and sanitize only x-goog-request-id from Google API response headers."""
+    raw_str = _get_header_case_insensitive(response, "x-goog-request-id")
+    if raw_str is None:
+        return None
+    return _sanitize_meta_token(raw_str, max_len=128)
+
+
 def _extract_retry_after_metadata(
     response: Any,
 ) -> tuple[str | None, float | None, str | None]:
     """Read Retry-After header case-insensitively into (sanitized_token, seconds, reset_at_iso)."""
-    headers = getattr(response, "headers", None)
-    if headers is None:
+    raw_str = _get_header_case_insensitive(response, "retry-after")
+    if raw_str is None:
         return None, None, None
     try:
-        raw = headers.get("retry-after")
-        if raw is None and hasattr(headers, "items"):
-            for key, val in headers.items():
-                if isinstance(key, str) and key.lower() == "retry-after":
-                    raw = val
-                    break
-        if raw is None:
-            return None, None, None
-        raw_str = str(raw).strip()
-        if not raw_str:
-            return None, None, None
         secs, reset_iso = _parse_retry_after_raw(raw_str)
         return _sanitize_meta_token(raw_str, max_len=64), secs, reset_iso
     except Exception:
@@ -541,6 +559,7 @@ def extract_safe_embedding_diagnostics(
     retry_after: str | None = None
     retry_after_seconds: float | None = None
     retry_after_reset_at: str | None = None
+    goog_request_id: str | None = None
 
     current: BaseException | None = exc
     while current is not None and id(current) not in seen_ids and len(chain_classes) < 10:
@@ -553,14 +572,15 @@ def extract_safe_embedding_diagnostics(
         if rpc_status is None and node_rpc is not None:
             rpc_status = node_rpc
 
+        resp_obj = getattr(current, "response", None)
         if retry_after is None:
-            ra_tok, ra_secs, ra_reset = _extract_retry_after_metadata(
-                getattr(current, "response", None)
-            )
+            ra_tok, ra_secs, ra_reset = _extract_retry_after_metadata(resp_obj)
             if ra_tok is not None:
                 retry_after = ra_tok
                 retry_after_seconds = ra_secs
                 retry_after_reset_at = ra_reset
+        if goog_request_id is None:
+            goog_request_id = _extract_goog_request_id(resp_obj)
 
         details_obj = getattr(current, "details", None)
         if isinstance(details_obj, dict):
@@ -615,6 +635,7 @@ def extract_safe_embedding_diagnostics(
         "retry_after_seconds": retry_after_seconds,
         "provider_retry_seconds": provider_retry_seconds,
         "reset_at": reset_at,
+        "goog_request_id": goog_request_id,
         "exception_chain": "->".join(chain_classes) if chain_classes else type(exc).__name__,
         "batch_index": ctx.get("batch_index"),
         "batch_count": ctx.get("batch_count"),
@@ -698,11 +719,12 @@ def _classify_embedding_error(
         stage = _sanitize_meta_token(ctx.get("stage"), max_len=32) or "embedding"
         duration_ms = ctx.get("duration_ms")
         logger.warning(
-            "gemini_embedding_failed request_id=%s stage=%s operation=%s model=%s app_code=%s "
+            "gemini_embedding_failed request_id=%s goog_request_id=%s stage=%s operation=%s model=%s app_code=%s "
             "http_status=%s rpc_status=%s quota_scope=%s quota_metric=%s quota_id=%s "
             "retry_delay=%s retry_after=%s exception_chain=%s duration_ms=%s "
             "batch_index=%s batch_count=%s batch_text_count=%s",
             req_id,
+            diag.get("goog_request_id") or "none",
             stage,
             diag["operation"],
             diag["model"],
