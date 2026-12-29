@@ -21,9 +21,10 @@ from app.core.exceptions import AppException
 from app.database.indexes import DOCUMENT_SUMMARIES_COLLECTION
 from app.schemas.intelligence import SummaryResponse, SummaryType
 from app.services.intelligence_utils import (
+    IntelligenceExecutionContext,
     build_page_tagged_batches,
-    get_or_create_chat_client,
-    invoke_gemini_json_async,
+    create_intelligence_execution_context,
+    invoke_gemini_intelligence_json_async,
     is_cache_stale_for_document,
     load_owned_document_with_pages,
 )
@@ -231,8 +232,7 @@ def _group_summary_blocks(blocks: list[str], max_chars: int) -> list[str]:
 
 
 async def _reduce_section_summaries(
-    client: ChatModelClient,
-    active_model: str,
+    exec_ctx: IntelligenceExecutionContext,
     filename: str,
     section_summaries: list[str],
     reduce_char_limit: int,
@@ -260,8 +260,8 @@ async def _reduce_section_summaries(
                 f"Document: {filename} (Group {idx} of {total_groups}, Level {level})\n\n"
                 f"Group Summaries:\n<source>\n{group_text}\n</source>"
             )
-            group_payload = await invoke_gemini_json_async(
-                client,
+            group_payload, _used_model = await invoke_gemini_intelligence_json_async(
+                exec_ctx,
                 _INTERMEDIATE_REDUCE_SYSTEM,
                 human_group,
                 deadline_at=deadline_at,
@@ -271,7 +271,6 @@ async def _reduce_section_summaries(
                 stage="summary_reduce_intermediate",
                 batch_index=idx,
                 batch_count=total_groups,
-                model_name=active_model,
             )
             condensed = str(
                 group_payload.get("section_summary")
@@ -293,8 +292,7 @@ async def _reduce_section_summaries(
 
 
 async def _generate_summary_text(
-    client: ChatModelClient,
-    active_model: str,
+    exec_ctx: IntelligenceExecutionContext,
     filename: str,
     batches: list[str],
     summary_type: SummaryType,
@@ -302,11 +300,12 @@ async def _generate_summary_text(
     deadline_at: float,
     reduce_char_limit: int,
     checkpoint_namespace: str | None = None,
-) -> str:
+) -> tuple[str, str]:
     style_instruction = SUMMARY_STYLE_GUIDANCE[summary_type]
     limitation_hint = (
         f"\nExtraction Note: {limitations_note}" if limitations_note else ""
     )
+    final_model = exec_ctx.primary_model
 
     if len(batches) == 1:
         _ensure_deadline_remaining(
@@ -321,8 +320,8 @@ async def _generate_summary_text(
             f"Document: {filename}{limitation_hint}\n\n"
             f"<source>\n{batches[0]}\n</source>"
         )
-        payload = await invoke_gemini_json_async(
-            client,
+        payload, final_model = await invoke_gemini_intelligence_json_async(
+            exec_ctx,
             system_prompt,
             human_prompt,
             deadline_at=deadline_at,
@@ -332,7 +331,6 @@ async def _generate_summary_text(
             stage="summary_direct",
             batch_index=1,
             batch_count=1,
-            model_name=active_model,
         )
         summary_text = str(payload.get("summary") or "").strip()
     else:
@@ -360,8 +358,8 @@ async def _generate_summary_text(
                 f"Document: {filename} (Section {idx} of {total_sections})\n\n"
                 f"<source>\n{batch}\n</source>"
             )
-            map_payload = await invoke_gemini_json_async(
-                client,
+            map_payload, final_model = await invoke_gemini_intelligence_json_async(
+                exec_ctx,
                 _MAP_SUMMARY_SYSTEM,
                 human_map,
                 deadline_at=deadline_at,
@@ -371,7 +369,6 @@ async def _generate_summary_text(
                 stage="summary_map",
                 batch_index=idx,
                 batch_count=total_sections,
-                model_name=active_model,
             )
             part = str(
                 map_payload.get("section_summary")
@@ -389,8 +386,7 @@ async def _generate_summary_text(
             section_summaries.append(f"[Section {idx}/{total_sections}]\n{part}")
 
         combined_sections = await _reduce_section_summaries(
-            client=client,
-            active_model=active_model,
+            exec_ctx=exec_ctx,
             filename=filename,
             section_summaries=section_summaries,
             reduce_char_limit=reduce_char_limit,
@@ -409,8 +405,8 @@ async def _generate_summary_text(
             f"Document: {filename}{limitation_hint}\n\n"
             f"Section Summaries:\n<source>\n{combined_sections}\n</source>"
         )
-        reduce_payload = await invoke_gemini_json_async(
-            client,
+        reduce_payload, final_model = await invoke_gemini_intelligence_json_async(
+            exec_ctx,
             reduce_system,
             reduce_human,
             deadline_at=deadline_at,
@@ -420,7 +416,6 @@ async def _generate_summary_text(
             stage="summary_reduce_final",
             batch_index=1,
             batch_count=1,
-            model_name=active_model,
         )
         summary_text = str(reduce_payload.get("summary") or "").strip()
 
@@ -430,7 +425,7 @@ async def _generate_summary_text(
             status_code=status.HTTP_502_BAD_GATEWAY,
             code="empty_ai_response",
         )
-    return summary_text
+    return summary_text, final_model
 
 
 async def summarize_document(
@@ -443,6 +438,8 @@ async def summarize_document(
     reduce_char_limit: int | None = None,
     model_name: str | None = None,
     chat_client: ChatModelClient | None = None,
+    fallback_model_name: str | None = None,
+    fallback_chat_client: ChatModelClient | None = None,
 ) -> SummaryResponse:
     """Return a cached or freshly generated AI summary stored in MongoDB."""
     req_id, req_token = ensure_request_id()
@@ -518,9 +515,11 @@ async def summarize_document(
                 if model_name is not None
                 else settings.SUMMARY_CHAT_MODEL
             )
-            client, active_model = get_or_create_chat_client(
+            exec_ctx = create_intelligence_execution_context(
                 chat_client=chat_client,
                 model_name=resolved_model_name,
+                fallback_chat_client=fallback_chat_client,
+                fallback_model_name=fallback_model_name,
                 request_timeout=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
                 thinking_level=settings.SUMMARY_THINKING_LEVEL,
             )
@@ -534,15 +533,14 @@ async def summarize_document(
                 summary_type=summary_type,
                 source_char_count=document.extracted_char_count,
                 document_updated_at=document.updated_at,
-                active_model=active_model,
+                active_model=exec_ctx.primary_model,
                 batch_count=len(batches),
             )
             if regenerate:
                 clear_summary_map_checkpoints(f"{owner_id}:{document.id}:")
 
-            summary_text = await _generate_summary_text(
-                client=client,
-                active_model=active_model,
+            summary_text, active_model = await _generate_summary_text(
+                exec_ctx=exec_ctx,
                 filename=document.original_filename,
                 batches=batches,
                 summary_type=summary_type,

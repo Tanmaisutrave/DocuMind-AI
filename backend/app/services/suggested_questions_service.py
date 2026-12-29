@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import hashlib
 import logging
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -10,14 +11,16 @@ from fastapi import status
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from app.core.config import settings
+from app.core.diagnostics import ensure_request_id, request_id_ctx
 from app.core.exceptions import AppException
 from app.database.indexes import SUGGESTED_QUESTIONS_COLLECTION
 from app.schemas.intelligence import SuggestedQuestionItem, SuggestedQuestionsResponse
 from app.services.intelligence_utils import (
     DEFAULT_BATCH_CHAR_LIMIT,
     build_page_tagged_batches,
-    get_or_create_chat_client,
-    invoke_gemini_json_async,
+    create_intelligence_execution_context,
+    invoke_gemini_intelligence_json_async,
     is_cache_stale_for_document,
     load_owned_document_with_pages,
 )
@@ -116,33 +119,168 @@ async def generate_suggested_questions(
     batch_char_limit: int = DEFAULT_BATCH_CHAR_LIMIT,
     model_name: str | None = None,
     chat_client: ChatModelClient | None = None,
+    fallback_model_name: str | None = None,
+    fallback_chat_client: ChatModelClient | None = None,
 ) -> SuggestedQuestionsResponse:
     """Return cached or freshly generated, deduplicated suggested questions from MongoDB."""
-    document, non_empty_pages, _limitations = await load_owned_document_with_pages(
-        mongo_db=mongo_db,
-        document_id=document_id,
-        owner_id=owner_id,
-    )
-
+    _req_id, req_token = ensure_request_id()
+    started = time.monotonic()
     try:
-        existing_cursor = (
-            mongo_db[SUGGESTED_QUESTIONS_COLLECTION]
-            .find({"document_id": document.id, "owner_id": owner_id})
-            .sort("display_order", 1)
+        document, non_empty_pages, _limitations = await load_owned_document_with_pages(
+            mongo_db=mongo_db,
+            document_id=document_id,
+            owner_id=owner_id,
         )
-        existing_docs = await existing_cursor.to_list(length=50)
-    except PyMongoError as exc:
-        raise AppException(
-            message="Database service is temporarily unavailable.",
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_unavailable",
-        ) from exc
 
-    if (
-        existing_docs
-        and not regenerate
-        and not is_cache_stale_for_document(existing_docs[0], document)
-    ):
+        try:
+            existing_cursor = (
+                mongo_db[SUGGESTED_QUESTIONS_COLLECTION]
+                .find({"document_id": document.id, "owner_id": owner_id})
+                .sort("display_order", 1)
+            )
+            existing_docs = await existing_cursor.to_list(length=50)
+        except PyMongoError as exc:
+            raise AppException(
+                message="Database service is temporarily unavailable.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="database_unavailable",
+            ) from exc
+
+        if (
+            existing_docs
+            and not regenerate
+            and not is_cache_stale_for_document(existing_docs[0], document)
+        ):
+            return SuggestedQuestionsResponse(
+                document_id=document.id,
+                original_filename=document.original_filename,
+                questions=[
+                    SuggestedQuestionItem(
+                        id=str(doc["_id"]),
+                        question=str(doc["question"]),
+                        category=str(doc["category"]),
+                    )
+                    for doc in existing_docs
+                ],
+                model=str(existing_docs[0]["model_name"]),
+                cached=True,
+            )
+
+        deadline_at = started + float(settings.SUMMARY_REQUEST_DEADLINE_SECONDS)
+        resolved_model_name = (
+            model_name
+            if model_name is not None
+            else settings.SUMMARY_CHAT_MODEL
+        )
+        exec_ctx = create_intelligence_execution_context(
+            chat_client=chat_client,
+            model_name=resolved_model_name,
+            fallback_chat_client=fallback_chat_client,
+            fallback_model_name=fallback_model_name,
+            request_timeout=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
+            thinking_level=settings.SUMMARY_THINKING_LEVEL,
+        )
+        batches = build_page_tagged_batches(
+            non_empty_pages,
+            max_chars_per_batch=batch_char_limit,
+        )
+
+        # For very long docs, sample start/middle/end batches to stay representative within token budgets
+        selected_batches = (
+            batches
+            if len(batches) <= 3
+            else [batches[0], batches[len(batches) // 2], batches[-1]]
+        )
+        context_excerpt = "\n\n".join(selected_batches)
+        human_prompt = (
+            f"Document: {document.original_filename}\n\n"
+            f"<source>\n{context_excerpt}\n</source>"
+        )
+
+        payload, active_model = await invoke_gemini_intelligence_json_async(
+            exec_ctx,
+            _QUESTIONS_SYSTEM_PROMPT,
+            human_prompt,
+            deadline_at=deadline_at,
+            per_call_timeout_seconds=settings.SUMMARY_PER_CALL_TIMEOUT_SECONDS,
+            max_attempts=settings.SUMMARY_MAX_RETRY_ATTEMPTS,
+            operation="suggested_questions",
+            stage="suggested_questions",
+            batch_index=1,
+            batch_count=1,
+        )
+        deduped = _deduplicate_questions(payload.get("questions"))
+
+        if not deduped:
+            raise AppException(
+                message="Gemini did not produce valid suggested questions for this document.",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                code="empty_ai_response",
+            )
+
+        now = datetime.now(timezone.utc)
+        new_docs: list[dict[str, Any]] = [
+            {
+                "_id": str(uuid4()),
+                "document_id": document.id,
+                "owner_id": owner_id,
+                "question": q_text,
+                "question_hash": q_hash,
+                "category": category,
+                "display_order": idx,
+                "model_name": active_model,
+                "source_char_count": document.extracted_char_count,
+                "document_updated_at": document.updated_at,
+                "created_at": now,
+                "updated_at": now,
+            }
+            for idx, (q_text, q_hash, category) in enumerate(deduped)
+        ]
+
+        try:
+            if existing_docs:
+                await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].delete_many(
+                    {"document_id": document.id, "owner_id": owner_id}
+                )
+            try:
+                await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(new_docs)
+            except DuplicateKeyError as exc:
+                if existing_docs:
+                    try:
+                        await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(existing_docs)
+                    except PyMongoError:
+                        logger.error(
+                            "reconciliation_required operation=restore_suggested_questions document_id=%s",
+                            document.id,
+                        )
+                raise AppException(
+                    message="Concurrent update detected for suggested questions. Please retry.",
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="suggested_questions_conflict",
+                ) from exc
+            except PyMongoError as exc:
+                if existing_docs:
+                    try:
+                        await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(existing_docs)
+                    except PyMongoError:
+                        logger.error(
+                            "reconciliation_required operation=restore_suggested_questions document_id=%s",
+                            document.id,
+                        )
+                raise AppException(
+                    message="Failed to persist suggested questions.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    code="database_unavailable",
+                ) from exc
+        except AppException:
+            raise
+        except PyMongoError as exc:
+            raise AppException(
+                message="Failed to persist suggested questions.",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="database_unavailable",
+            ) from exc
+
         return SuggestedQuestionsResponse(
             document_id=document.id,
             original_filename=document.original_filename,
@@ -152,121 +290,11 @@ async def generate_suggested_questions(
                     question=str(doc["question"]),
                     category=str(doc["category"]),
                 )
-                for doc in existing_docs
+                for doc in new_docs
             ],
-            model=str(existing_docs[0]["model_name"]),
-            cached=True,
+            model=active_model,
+            cached=False,
         )
-
-    client, active_model = get_or_create_chat_client(
-        chat_client=chat_client,
-        model_name=model_name,
-    )
-    batches = build_page_tagged_batches(
-        non_empty_pages,
-        max_chars_per_batch=batch_char_limit,
-    )
-
-    # For very long docs, sample start/middle/end batches to stay representative within token budgets
-    selected_batches = (
-        batches
-        if len(batches) <= 3
-        else [batches[0], batches[len(batches) // 2], batches[-1]]
-    )
-    context_excerpt = "\n\n".join(selected_batches)
-    human_prompt = (
-        f"Document: {document.original_filename}\n\n"
-        f"<source>\n{context_excerpt}\n</source>"
-    )
-
-    payload = await invoke_gemini_json_async(
-        client,
-        _QUESTIONS_SYSTEM_PROMPT,
-        human_prompt,
-    )
-    deduped = _deduplicate_questions(payload.get("questions"))
-
-    if not deduped:
-        raise AppException(
-            message="Gemini did not produce valid suggested questions for this document.",
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            code="empty_ai_response",
-        )
-
-    now = datetime.now(timezone.utc)
-    new_docs: list[dict[str, Any]] = [
-        {
-            "_id": str(uuid4()),
-            "document_id": document.id,
-            "owner_id": owner_id,
-            "question": q_text,
-            "question_hash": q_hash,
-            "category": category,
-            "display_order": idx,
-            "model_name": active_model,
-            "source_char_count": document.extracted_char_count,
-            "document_updated_at": document.updated_at,
-            "created_at": now,
-            "updated_at": now,
-        }
-        for idx, (q_text, q_hash, category) in enumerate(deduped)
-    ]
-
-    try:
-        if existing_docs:
-            await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].delete_many(
-                {"document_id": document.id, "owner_id": owner_id}
-            )
-        try:
-            await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(new_docs)
-        except DuplicateKeyError as exc:
-            if existing_docs:
-                try:
-                    await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(existing_docs)
-                except PyMongoError:
-                    logger.error(
-                        "reconciliation_required operation=restore_suggested_questions document_id=%s",
-                        document.id,
-                    )
-            raise AppException(
-                message="Concurrent update detected for suggested questions. Please retry.",
-                status_code=status.HTTP_409_CONFLICT,
-                code="suggested_questions_conflict",
-            ) from exc
-        except PyMongoError as exc:
-            if existing_docs:
-                try:
-                    await mongo_db[SUGGESTED_QUESTIONS_COLLECTION].insert_many(existing_docs)
-                except PyMongoError:
-                    logger.error(
-                        "reconciliation_required operation=restore_suggested_questions document_id=%s",
-                        document.id,
-                    )
-            raise AppException(
-                message="Failed to persist suggested questions.",
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                code="database_unavailable",
-            ) from exc
-    except AppException:
-        raise
-    except PyMongoError as exc:
-        raise AppException(
-            message="Failed to persist suggested questions.",
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            code="database_unavailable",
-        ) from exc
-
-    return SuggestedQuestionsResponse(
-        document_id=document.id,
-        original_filename=document.original_filename,
-        questions=[
-            SuggestedQuestionItem(
-                id=str(doc["_id"]),
-                question=str(doc["question"]),
-                category=str(doc["category"]),
-            )
-            for doc in new_docs
-        ],
-        model=active_model,
-        cached=False,
-    )
+    finally:
+        if req_token is not None:
+            request_id_ctx.reset(req_token)

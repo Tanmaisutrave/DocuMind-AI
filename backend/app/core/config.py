@@ -144,6 +144,7 @@ class Settings(BaseSettings):
 
     # Whole-document summarization configuration
     SUMMARY_CHAT_MODEL: str | None = None
+    SUMMARY_FALLBACK_MODEL: str | None = "gemini-3.5-flash-lite"
     SUMMARY_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] | None = "low"
     SUMMARY_REQUEST_DEADLINE_SECONDS: float = Field(default=150.0, ge=15.0, le=300.0)
     SUMMARY_PER_CALL_TIMEOUT_SECONDS: float = Field(default=45.0, ge=5.0, le=120.0)
@@ -179,7 +180,7 @@ class Settings(BaseSettings):
             raise ValueError("Gemini model identifier must not be empty.")
         return cleaned
 
-    @field_validator("SUMMARY_CHAT_MODEL", "GEMINI_CHAT_FALLBACK_MODEL")
+    @field_validator("SUMMARY_CHAT_MODEL", "GEMINI_CHAT_FALLBACK_MODEL", "SUMMARY_FALLBACK_MODEL")
     @classmethod
     def normalize_optional_summary_model(cls, value: str | None) -> str | None:
         """Allow None/blank (disables override/fallback) or strip explicit model identifier."""
