@@ -720,3 +720,179 @@ def test_11_12_13_session_persistence_failover_success_and_compensation_on_doubl
             assert saved_session["message_count"] == 2
     finally:
         app.dependency_overrides.clear()
+
+
+def test_retry_after_exact_honoring_unclipped_and_deadline_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Retry-After=2s & >12s are respected in full (including deadline_at=None), and oversized Retry-After skips fallback."""
+    import app.services.rag_service as rag_mod
+
+    clock = {"t": 800.0}
+    sleeps: list[float] = []
+
+    def sim_sleep(secs: float) -> None:
+        sleeps.append(float(secs))
+        clock["t"] += float(secs)
+
+    monkeypatch.setattr("tenacity.nap.time.sleep", sim_sleep)
+    monkeypatch.setattr(rag_mod.time, "monotonic", lambda: clock["t"])
+
+    mongo_db = InMemoryAsyncMongoDatabase()
+    doc_id = _seed_doc(mongo_db, tmp_path, owner_id="u-retry-after")
+    embedder = EmbeddingService(
+        query_client=_FixedEmbedder(),
+        rate_limiter=SharedEmbeddingRateLimiter(min_interval_seconds=0.0),
+    )
+
+    def _ok_msg(text: str) -> AIMessage:
+        return AIMessage(
+            content=json.dumps(
+                {
+                    "answer": text,
+                    "cited_chunk_ids": [1],
+                    "insufficient_context": False,
+                }
+            )
+        )
+
+    class _Prim503WithHeader:
+        def __init__(self, headers: dict[str, str] | None = None, cost_s: float = 2.0) -> None:
+            self.calls = 0
+            self.err = _make_upstream_error(503, "UNAVAILABLE", headers=headers)
+            self.cost_s = cost_s
+
+        def invoke(self, _msgs):
+            self.calls += 1
+            clock["t"] += self.cost_s
+            raise self.err
+
+    class _FallbackSucceedsAfterWait:
+        def __init__(self, min_dispatch_at: float) -> None:
+            self.calls = 0
+            self.min_dispatch_at = min_dispatch_at
+
+        def invoke(self, _msgs):
+            self.calls += 1
+            assert clock["t"] >= self.min_dispatch_at - 1e-9
+            return _ok_msg("Recovered after honoring Retry-After.")
+
+    # 1) Retry-After=2s is respected in full before fallback succeeds
+    sleeps.clear()
+    clock["t"] = 800.0
+    monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 40.0)
+    fb_2 = _FallbackSucceedsAfterWait(min_dispatch_at=804.0)
+    res_2 = asyncio.run(
+        RagService(
+            similarity_threshold=0.1,
+            embedding_service=embedder,
+            chat_client=_Prim503WithHeader({"Retry-After": "2"}, cost_s=2.0),
+            fallback_chat_model_name="gemini-3.5-flash-lite",
+            fallback_chat_client=fb_2,
+        ).answer_question(
+            mongo_db=mongo_db,
+            question="Retry-After 2s?",
+            owner_id="u-retry-after",
+            document_ids=[doc_id],
+        )
+    )
+    assert sleeps == [2.0]
+    assert fb_2.calls == 1
+    assert res_2.fallback_used is True
+
+    # 2) Retry-After=18s (> 12s) is NOT capped to 12s when remaining deadline fits (40s - 2s - 18s - 1s = 19s >= 6s)
+    sleeps.clear()
+    clock["t"] = 900.0
+    monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 40.0)
+    fb_18 = _FallbackSucceedsAfterWait(min_dispatch_at=920.0)
+    with caplog.at_level(logging.WARNING):
+        res_18 = asyncio.run(
+            RagService(
+                similarity_threshold=0.1,
+                embedding_service=embedder,
+                chat_client=_Prim503WithHeader({"Retry-After": "18"}, cost_s=2.0),
+                fallback_chat_model_name="gemini-3.5-flash-lite",
+                fallback_chat_client=fb_18,
+            ).answer_question(
+                mongo_db=mongo_db,
+                question="Retry-After 18s?",
+                owner_id="u-retry-after",
+                document_ids=[doc_id],
+            )
+        )
+    assert sleeps == [18.0]
+    assert fb_18.calls == 1
+    assert res_18.fallback_used is True
+    assert "delay_seconds=18.00" in caplog.text
+
+    # 3) With deadline_at=None, Retry-After=20s (> 12s) is still respected without shortening
+    sleeps.clear()
+    clock["t"] = 950.0
+    fb_20_nodl = _FallbackSucceedsAfterWait(min_dispatch_at=972.0)
+    rag_nodl = RagService(
+        similarity_threshold=0.1,
+        embedding_service=embedder,
+        chat_client=_Prim503WithHeader({"Retry-After": "20"}, cost_s=2.0),
+        fallback_chat_model_name="gemini-3.5-flash-lite",
+        fallback_chat_client=fb_20_nodl,
+    )
+    _resp, used_model, fb_used = rag_nodl._invoke_chat_with_failover(["msg"], deadline_at=None)
+    assert sleeps == [20.0]
+    assert fb_20_nodl.calls == 1
+    assert used_model == "gemini-3.5-flash-lite"
+    assert fb_used is True
+
+    # 4) Retry-After=25s cannot fit 30s deadline (30 - 3 - 25 - 1 = 1s < 6s) -> skips fallback & preserves primary 503
+    sleeps.clear()
+    caplog.clear()
+    clock["t"] = 1000.0
+    monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 30.0)
+    fb_skipped = _FallbackSucceedsAfterWait(min_dispatch_at=9999.0)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(AppException) as exc_skip:
+            asyncio.run(
+                RagService(
+                    similarity_threshold=0.1,
+                    embedding_service=embedder,
+                    chat_client=_Prim503WithHeader({"Retry-After": "25"}, cost_s=3.0),
+                    fallback_chat_model_name="gemini-3.5-flash-lite",
+                    fallback_chat_client=fb_skipped,
+                ).answer_question(
+                    mongo_db=mongo_db,
+                    question="Oversized Retry-After skips fallback?",
+                    owner_id="u-retry-after",
+                    document_ids=[doc_id],
+                )
+            )
+    assert sleeps == []
+    assert fb_skipped.calls == 0
+    assert exc_skip.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert exc_skip.value.code == "chat_upstream_unavailable"
+    assert "gemini_chat_fallback_skipped" in caplog.text
+    assert "reason=insufficient_deadline" in caplog.text
+
+    # 5) Normal fallback without Retry-After activates immediately with zero wait
+    sleeps.clear()
+    clock["t"] = 1100.0
+    monkeypatch.setattr(settings, "RAG_REQUEST_DEADLINE_SECONDS", 40.0)
+    fb_normal = _FallbackSucceedsAfterWait(min_dispatch_at=1102.0)
+    res_normal = asyncio.run(
+        RagService(
+            similarity_threshold=0.1,
+            embedding_service=embedder,
+            chat_client=_Prim503WithHeader(None, cost_s=2.0),
+            fallback_chat_model_name="gemini-3.5-flash-lite",
+            fallback_chat_client=fb_normal,
+        ).answer_question(
+            mongo_db=mongo_db,
+            question="Normal fallback without header?",
+            owner_id="u-retry-after",
+            document_ids=[doc_id],
+        )
+    )
+    assert sleeps == []
+    assert fb_normal.calls == 1
+    assert res_normal.model == "gemini-3.5-flash-lite"
+    assert res_normal.fallback_used is True

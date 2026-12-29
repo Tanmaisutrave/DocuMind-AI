@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -1145,18 +1146,28 @@ class RagService:
                 raise
 
             resolved_fallback_model = fallback_model or self.chat_model_name
-            provider_delay = None
+            provider_delay: float | None = None
             raw_delay = primary_diag.get("retry_delay")
             raw_retry_after = primary_diag.get("retry_after_seconds")
-            if isinstance(raw_retry_after, (int, float)) and raw_retry_after > 0.0:
+            if (
+                isinstance(raw_retry_after, (int, float))
+                and not isinstance(raw_retry_after, bool)
+                and math.isfinite(float(raw_retry_after))
+                and float(raw_retry_after) > 0.0
+            ):
                 provider_delay = float(raw_retry_after)
             elif raw_delay is not None:
                 from app.services.embedding_service import _parse_retry_delay_seconds
 
                 provider_delay = _parse_retry_delay_seconds(raw_delay)
 
-            wait_s = min(provider_delay, 12.0) if provider_delay and provider_delay > 0.0 else 0.0
-            required_wait = max(wait_s, provider_delay or 0.0)
+            # Respect explicit provider Retry-After / retryDelay in full rather than clamping to 12s;
+            # the 12s cap applies only to locally computed exponential-jitter waits.
+            wait_s = (
+                provider_delay
+                if (provider_delay is not None and math.isfinite(provider_delay) and provider_delay > 0.0)
+                else 0.0
+            )
             reserve = 1.0
             min_fallback_budget = (
                 15.0 if mapped_primary.code == "chat_timeout" else 6.0
@@ -1164,8 +1175,8 @@ class RagService:
 
             if deadline_at is not None:
                 remaining_now = deadline_at - time.monotonic()
-                usable_remaining = remaining_now - required_wait - reserve
-                if usable_remaining < min_fallback_budget or (remaining_now - required_wait) <= 2.0:
+                usable_remaining = remaining_now - wait_s - reserve
+                if usable_remaining < min_fallback_budget or (remaining_now - wait_s) <= 2.0:
                     logger.warning(
                         "gemini_chat_fallback_skipped request_id=%s primary_model=%s "
                         "fallback_model=%s reason=insufficient_deadline trigger_category=%s "
@@ -1176,7 +1187,7 @@ class RagService:
                         primary_diag.get("error_category", "unknown"),
                         mapped_primary.code,
                         remaining_now,
-                        required_wait + min_fallback_budget + reserve,
+                        wait_s + min_fallback_budget + reserve,
                     )
                     raise
 
