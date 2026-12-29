@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     # Google Gemini configuration (verified supported model identifiers)
     GEMINI_API_KEY: str = ""
     GEMINI_CHAT_MODEL: str = "gemini-3.8-flash"
+    GEMINI_CHAT_FALLBACK_MODEL: str | None = "gemini-3.5-flash-lite"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_MAX_OUTPUT_TOKENS: int = Field(default=4096, ge=256, le=65536)
     GEMINI_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] | None = "low"
@@ -178,10 +179,10 @@ class Settings(BaseSettings):
             raise ValueError("Gemini model identifier must not be empty.")
         return cleaned
 
-    @field_validator("SUMMARY_CHAT_MODEL")
+    @field_validator("SUMMARY_CHAT_MODEL", "GEMINI_CHAT_FALLBACK_MODEL")
     @classmethod
     def normalize_optional_summary_model(cls, value: str | None) -> str | None:
-        """Allow None/blank (falls back to GEMINI_CHAT_MODEL) or strip explicit summary model."""
+        """Allow None/blank (disables override/fallback) or strip explicit model identifier."""
         if value is None:
             return None
         cleaned = value.strip()

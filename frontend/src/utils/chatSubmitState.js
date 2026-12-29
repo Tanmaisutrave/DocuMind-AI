@@ -159,11 +159,12 @@ export function formatChatErrorMessage(err) {
   if (
     err.code === "chat_upstream_unavailable" ||
     err.code === "chat_upstream_bad_gateway" ||
-    err.code === "chat_network_error"
+    err.code === "chat_network_error" ||
+    err.code === "chat_service_error"
   ) {
     return (
       err.message ||
-      "Gemini AI is temporarily unavailable due to high upstream demand. Please retry in a moment."
+      "Gemini AI providers are temporarily unavailable right now. Please retry in a moment."
     );
   }
   if (err.code === "embedding_auth_failed" || err.code === "chat_auth_failed") {

@@ -158,3 +158,37 @@ test("Coordinated timeout configuration and cancellation handling exist in API c
   assert.match(workspaceSrc, /lastFailedQuestion/);
   assert.match(workspaceSrc, /finally\s*\{[\s\S]*submissionLockRef\.current\.release\(\)[\s\S]*setAsking\(false\)/);
 });
+
+test("16. Failover success displays normal answer and multi-provider failure avoids timeout mislabeling", () => {
+  // Primary failed -> backend transparent failover succeeded: single clean user+assistant pair
+  const optimistic = buildOptimisticUserMessage("What is the cash runway?", "11:00 AM", 701);
+  const savedUser = { id: "u-1", role: "user", content: "What is the cash runway?", timestamp: "11:00 AM" };
+  const savedAssistant = {
+    id: "a-1",
+    role: "assistant",
+    content: "Cash runway is 18 months.",
+    model: "gemini-3.5-flash-lite",
+    timestamp: "11:00 AM",
+    citations: [],
+  };
+  const turned = applySuccessfulChatTurn([optimistic], optimistic.id, savedUser, savedAssistant);
+  assert.equal(turned.length, 2);
+  assert.equal(turned.some((m) => m.isError || m.isFailed), false);
+  assert.equal(turned[1].model, "gemini-3.5-flash-lite");
+
+  // Both models unavailable -> shows temporary unavailability message, NOT a timeout
+  const bothUnavailableMsg = formatChatErrorMessage({
+    code: "chat_upstream_unavailable",
+    status: 503,
+    message: "Gemini AI providers are temporarily unavailable due to high upstream demand. Please retry in a moment.",
+  });
+  assert.match(bothUnavailableMsg, /temporarily unavailable/i);
+  assert.doesNotMatch(bothUnavailableMsg, /timed out/i);
+
+  const serviceErrMsg = formatChatErrorMessage({
+    code: "chat_service_error",
+    status: 503,
+  });
+  assert.match(serviceErrMsg, /temporarily unavailable/i);
+  assert.doesNotMatch(serviceErrMsg, /verify your backend and gemini api key/i);
+});

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Callable, Protocol, Sequence
 
@@ -90,6 +91,8 @@ class RagAnswerResult:
     retrieved_chunks_count: int
     model: str
     insufficient_context: bool
+    primary_model: str | None = None
+    fallback_used: bool = False
 
 
 def _extract_safe_token_counts(response: Any) -> tuple[int | None, int | None, int | None]:
@@ -684,6 +687,7 @@ def run_gemini_call_with_retry(
     batch_index: int | None = None,
     batch_count: int | None = None,
     attempt_log_prefix: str = "gemini_chat",
+    model_role: str | None = None,
 ) -> Any:
     """Shared deadline-aware Tenacity retry runner for AI Chat and summary operations."""
     req_id = get_request_id()
@@ -697,6 +701,7 @@ def run_gemini_call_with_retry(
         if batch_index is not None and batch_count is not None
         else ""
     )
+    role_label = f" model_role={model_role}" if model_role else ""
 
     def _invoke_attempt() -> Any:
         nonlocal attempt_counter, last_attempt_duration_s
@@ -734,7 +739,7 @@ def run_gemini_call_with_retry(
                 context={"model": model_name, "operation": operation},
             )
             logger.info(
-                "%s_attempt_failed request_id=%s goog_request_id=%s stage=%s operation=%s%s "
+                "%s_attempt_failed request_id=%s goog_request_id=%s stage=%s operation=%s%s%s "
                 "attempt=%s max_attempts=%s model=%s effective_timeout_s=%s "
                 "remaining_deadline_s=%s duration_ms=%.1f exception_class=%s "
                 "http_status=%s rpc_status=%s error_category=%s provider_classification=%s",
@@ -744,6 +749,7 @@ def run_gemini_call_with_retry(
                 stage,
                 operation,
                 batch_label,
+                role_label,
                 attempt_counter,
                 resolved_max_attempts,
                 model_name,
@@ -765,7 +771,7 @@ def run_gemini_call_with_retry(
         )
         in_tok, out_tok, reason_tok = _extract_safe_token_counts(result)
         logger.info(
-            "%s_attempt_succeeded request_id=%s stage=%s operation=%s%s "
+            "%s_attempt_succeeded request_id=%s stage=%s operation=%s%s%s "
             "attempt=%s max_attempts=%s model=%s effective_timeout_s=%s "
             "remaining_deadline_s=%s duration_ms=%.1f final_outcome=succeeded "
             "input_tokens=%s output_tokens=%s reasoning_tokens=%s",
@@ -774,6 +780,7 @@ def run_gemini_call_with_retry(
             stage,
             operation,
             batch_label,
+            role_label,
             attempt_counter,
             resolved_max_attempts,
             model_name,
@@ -807,7 +814,7 @@ def run_gemini_call_with_retry(
             (deadline_at - time.monotonic()) if deadline_at is not None else None
         )
         logger.warning(
-            "gemini_retry_decision request_id=%s goog_request_id=%s stage=%s operation=%s%s "
+            "gemini_retry_decision request_id=%s goog_request_id=%s stage=%s operation=%s%s%s "
             "model=%s attempt=%s next_attempt=%s max_attempts=%s retry_decision=retry "
             "retry_reason=%s app_code=%s http_status=%s rpc_status=%s delay_seconds=%.2f "
             "wait_source=%s quota_scope=%s remaining_deadline_s=%s",
@@ -816,6 +823,7 @@ def run_gemini_call_with_retry(
             stage,
             operation,
             batch_label,
+            role_label,
             model_name,
             retry_state.attempt_number,
             retry_state.attempt_number + 1,
@@ -954,7 +962,7 @@ def run_gemini_call_with_retry(
             (deadline_at - time.monotonic()) if deadline_at is not None else None
         )
         logger.warning(
-            "gemini_retry_decision request_id=%s goog_request_id=%s stage=%s operation=%s%s "
+            "gemini_retry_decision request_id=%s goog_request_id=%s stage=%s operation=%s%s%s "
             "model=%s attempt=%s max_attempts=%s retry_decision=%s "
             "retry_reason=%s app_code=%s http_status=%s rpc_status=%s "
             "remaining_deadline_s=%s final_outcome=failed",
@@ -963,6 +971,7 @@ def run_gemini_call_with_retry(
             stage,
             operation,
             batch_label,
+            role_label,
             model_name,
             attempt_counter,
             resolved_max_attempts,
@@ -986,6 +995,8 @@ class RagService:
         max_context_chars: int | None = None,
         embedding_service: EmbeddingService | None = None,
         chat_client: ChatModelClient | None = None,
+        fallback_chat_model_name: str | None = None,
+        fallback_chat_client: ChatModelClient | None = None,
     ) -> None:
         self.chat_model_name = (chat_model_name or settings.GEMINI_CHAT_MODEL).strip()
         self.similarity_threshold = (
@@ -995,17 +1006,70 @@ class RagService:
         )
         self.max_context_chars = max_context_chars or settings.RAG_MAX_CONTEXT_CHARS
         self.embedding_service = embedding_service
+        self._client_lock = threading.Lock()
         self._chat_client = chat_client
+        self._fallback_chat_client = fallback_chat_client
+
+        # Preserve single-client unit-test behavior when an injected chat_client is passed without
+        # specifying fallback_chat_client or fallback_chat_model_name.
+        if (
+            chat_client is not None
+            and fallback_chat_client is None
+            and fallback_chat_model_name is None
+        ):
+            self.fallback_chat_model_name: str | None = None
+        else:
+            raw_fallback = (
+                fallback_chat_model_name
+                if fallback_chat_model_name is not None
+                else settings.GEMINI_CHAT_FALLBACK_MODEL
+            )
+            cleaned_fallback = (raw_fallback or "").strip() or None
+            if cleaned_fallback == self.chat_model_name and fallback_chat_client is None:
+                cleaned_fallback = None
+            if cleaned_fallback is None and fallback_chat_client is not None:
+                cleaned_fallback = (
+                    getattr(fallback_chat_client, "model", None)
+                    or settings.GEMINI_CHAT_FALLBACK_MODEL
+                    or "gemini-fallback"
+                )
+            self.fallback_chat_model_name = cleaned_fallback
 
     def _get_chat_client(self) -> ChatModelClient:
-        if self._chat_client is None:
-            self._chat_client = create_gemini_chat_client(
-                model_name=self.chat_model_name,
-                max_output_tokens=min(settings.GEMINI_MAX_OUTPUT_TOKENS, 2048),
-                request_timeout=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
-                thinking_level=settings.GEMINI_THINKING_LEVEL,
-            )
-        return self._chat_client
+        with self._client_lock:
+            if self._chat_client is None:
+                self._chat_client = create_gemini_chat_client(
+                    model_name=self.chat_model_name,
+                    max_output_tokens=min(settings.GEMINI_MAX_OUTPUT_TOKENS, 2048),
+                    request_timeout=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
+                    thinking_level=settings.GEMINI_THINKING_LEVEL,
+                )
+            return self._chat_client
+
+    def _get_fallback_chat_client(self) -> ChatModelClient | None:
+        if not self.fallback_chat_model_name and self._fallback_chat_client is None:
+            return None
+        with self._client_lock:
+            if self._fallback_chat_client is None and self.fallback_chat_model_name:
+                self._fallback_chat_client = create_gemini_chat_client(
+                    model_name=self.fallback_chat_model_name,
+                    max_output_tokens=min(settings.GEMINI_MAX_OUTPUT_TOKENS, 2048),
+                    request_timeout=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
+                    thinking_level=settings.GEMINI_THINKING_LEVEL,
+                )
+            return self._fallback_chat_client
+
+    @staticmethod
+    def _build_invoke_fn(
+        client: ChatModelClient,
+        messages: Sequence[Any],
+    ) -> Callable[[float | None], Any]:
+        def _call_once(effective_timeout: float | None) -> Any:
+            if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
+                return client.invoke(messages, timeout=effective_timeout)
+            return client.invoke(messages)
+
+        return _call_once
 
     def _invoke_chat_with_retry(
         self,
@@ -1013,14 +1077,8 @@ class RagService:
         deadline_at: float | None = None,
     ) -> Any:
         client = self._get_chat_client()
-
-        def _call_once(effective_timeout: float | None) -> Any:
-            if effective_timeout is not None and isinstance(client, ChatGoogleGenerativeAI):
-                return client.invoke(messages, timeout=effective_timeout)
-            return client.invoke(messages)
-
         return run_gemini_call_with_retry(
-            invoke_fn=_call_once,
+            invoke_fn=self._build_invoke_fn(client, messages),
             model_name=self.chat_model_name,
             stage="gemini_chat",
             operation="chat_completion",
@@ -1033,7 +1091,165 @@ class RagService:
             max_slow_504_retries=1,
             max_retry_wait_seconds=12.0,
             attempt_log_prefix="gemini_chat",
+            model_role="primary",
         )
+
+    def _invoke_chat_with_failover(
+        self,
+        messages: Sequence[Any],
+        deadline_at: float | None = None,
+    ) -> tuple[Any, str, bool]:
+        """Run primary model and fail over once to verified fallback on retryable failures."""
+        req_id = get_request_id()
+        fallback_model = self.fallback_chat_model_name
+        has_fallback = bool(fallback_model or self._fallback_chat_client is not None)
+
+        if not has_fallback:
+            return (
+                self._invoke_chat_with_retry(messages, deadline_at=deadline_at),
+                self.chat_model_name,
+                False,
+            )
+
+        primary_client = self._get_chat_client()
+        try:
+            # When fallback is configured, fail over promptly after 1 primary attempt
+            # on retryable 503/504 errors instead of exhausting retries on the failing model.
+            response = run_gemini_call_with_retry(
+                invoke_fn=self._build_invoke_fn(primary_client, messages),
+                model_name=self.chat_model_name,
+                stage="gemini_chat",
+                operation="chat_completion",
+                max_attempts=1,
+                deadline_at=deadline_at,
+                per_call_timeout_seconds=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
+                min_retry_call_budget_seconds=6.0,
+                slow_timeout_threshold_seconds=10.0,
+                slow_timeout_min_remaining_seconds=20.0,
+                max_slow_504_retries=0,
+                max_retry_wait_seconds=12.0,
+                attempt_log_prefix="gemini_chat",
+                model_role="primary",
+            )
+            return response, self.chat_model_name, False
+        except Exception as primary_exc:
+            mapped_primary, primary_diag = _map_chat_error_and_diag(
+                primary_exc,
+                context={"model": self.chat_model_name, "operation": "chat_completion"},
+            )
+            if (
+                is_daily_quota_exhausted(primary_diag)
+                or mapped_primary.code in ("chat_auth_failed", "chat_invalid_request")
+                or not _is_transient_api_error(primary_exc)
+            ):
+                raise
+
+            resolved_fallback_model = fallback_model or self.chat_model_name
+            provider_delay = None
+            raw_delay = primary_diag.get("retry_delay")
+            raw_retry_after = primary_diag.get("retry_after_seconds")
+            if isinstance(raw_retry_after, (int, float)) and raw_retry_after > 0.0:
+                provider_delay = float(raw_retry_after)
+            elif raw_delay is not None:
+                from app.services.embedding_service import _parse_retry_delay_seconds
+
+                provider_delay = _parse_retry_delay_seconds(raw_delay)
+
+            wait_s = min(provider_delay, 12.0) if provider_delay and provider_delay > 0.0 else 0.0
+            required_wait = max(wait_s, provider_delay or 0.0)
+            reserve = 1.0
+            min_fallback_budget = (
+                15.0 if mapped_primary.code == "chat_timeout" else 6.0
+            )
+
+            if deadline_at is not None:
+                remaining_now = deadline_at - time.monotonic()
+                usable_remaining = remaining_now - required_wait - reserve
+                if usable_remaining < min_fallback_budget or (remaining_now - required_wait) <= 2.0:
+                    logger.warning(
+                        "gemini_chat_fallback_skipped request_id=%s primary_model=%s "
+                        "fallback_model=%s reason=insufficient_deadline trigger_category=%s "
+                        "app_code=%s remaining_deadline_s=%.2f required_budget_s=%.2f",
+                        req_id,
+                        self.chat_model_name,
+                        resolved_fallback_model,
+                        primary_diag.get("error_category", "unknown"),
+                        mapped_primary.code,
+                        remaining_now,
+                        required_wait + min_fallback_budget + reserve,
+                    )
+                    raise
+
+            if wait_s > 0.0:
+                tenacity.nap.sleep(wait_s)
+
+            remaining_before_fb = (
+                (deadline_at - time.monotonic()) if deadline_at is not None else None
+            )
+            logger.warning(
+                "gemini_chat_fallback_activated request_id=%s goog_request_id=%s "
+                "primary_model=%s fallback_model=%s trigger_category=%s app_code=%s "
+                "http_status=%s rpc_status=%s delay_seconds=%.2f remaining_deadline_s=%s",
+                req_id,
+                primary_diag.get("goog_request_id") or "none",
+                self.chat_model_name,
+                resolved_fallback_model,
+                primary_diag.get("error_category", "unknown"),
+                mapped_primary.code,
+                primary_diag["http_status"] if primary_diag["http_status"] is not None else "unknown",
+                primary_diag["rpc_status"] or "unknown",
+                wait_s,
+                f"{remaining_before_fb:.2f}" if remaining_before_fb is not None else "none",
+            )
+
+            fallback_client = self._get_fallback_chat_client()
+            if fallback_client is None:
+                raise
+
+            fallback_started = time.monotonic()
+            try:
+                fb_response = run_gemini_call_with_retry(
+                    invoke_fn=self._build_invoke_fn(fallback_client, messages),
+                    model_name=resolved_fallback_model,
+                    stage="gemini_chat",
+                    operation="chat_completion",
+                    max_attempts=min(2, max(1, int(settings.GEMINI_CHAT_MAX_RETRY_ATTEMPTS))),
+                    deadline_at=deadline_at,
+                    per_call_timeout_seconds=settings.GEMINI_CHAT_TIMEOUT_SECONDS,
+                    min_retry_call_budget_seconds=6.0,
+                    slow_timeout_threshold_seconds=10.0,
+                    slow_timeout_min_remaining_seconds=20.0,
+                    max_slow_504_retries=0,
+                    max_retry_wait_seconds=12.0,
+                    attempt_log_prefix="gemini_chat",
+                    model_role="fallback",
+                )
+                return fb_response, resolved_fallback_model, True
+            except Exception as fallback_exc:
+                fb_ms = (time.monotonic() - fallback_started) * 1000.0
+                classified_fb = _classify_chat_error(
+                    fallback_exc,
+                    context={
+                        "request_id": req_id,
+                        "stage": "gemini_chat",
+                        "operation": "chat_completion_fallback",
+                        "model": resolved_fallback_model,
+                        "duration_ms": fb_ms,
+                    },
+                )
+                if classified_fb.code == "chat_upstream_unavailable":
+                    raise AppException(
+                        message="Gemini AI providers are temporarily unavailable due to high upstream demand. Please retry in a moment.",
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        code="chat_upstream_unavailable",
+                    ) from fallback_exc
+                if classified_fb.code == "chat_invalid_request":
+                    raise AppException(
+                        message=f"Configured fallback Gemini model '{resolved_fallback_model}' is unavailable or invalid.",
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        code="chat_invalid_request",
+                    ) from fallback_exc
+                raise classified_fb from fallback_exc
 
     async def _validate_selected_documents(
         self,
@@ -1207,8 +1423,8 @@ class RagService:
 
             chat_started = time.monotonic()
             try:
-                raw_response = await run_in_threadpool(
-                    self._invoke_chat_with_retry,
+                raw_response, final_model, fallback_used = await run_in_threadpool(
+                    self._invoke_chat_with_failover,
                     messages,
                     deadline_at=deadline_at,
                 )
@@ -1230,10 +1446,13 @@ class RagService:
             chat_ms = (time.monotonic() - chat_started) * 1000.0
             total_ms = (time.monotonic() - rag_started) * 1000.0
             logger.info(
-                "rag_answer_completed request_id=%s stage=gemini_chat model=%s "
+                "rag_answer_completed request_id=%s stage=gemini_chat primary_model=%s "
+                "final_model=%s fallback_used=%s final_outcome=succeeded "
                 "chat_ms=%.1f total_ms=%.1f retrieved_chunks=%d",
                 req_id,
                 self.chat_model_name,
+                final_model,
+                str(fallback_used).lower(),
                 chat_ms,
                 total_ms,
                 len(supplied_chunks),
@@ -1258,8 +1477,10 @@ class RagService:
                 answer=answer_text,
                 citations=citations,
                 retrieved_chunks_count=len(supplied_chunks),
-                model=self.chat_model_name,
+                model=final_model,
                 insufficient_context=model_insufficient,
+                primary_model=self.chat_model_name,
+                fallback_used=fallback_used,
             )
         finally:
             if req_token is not None:
