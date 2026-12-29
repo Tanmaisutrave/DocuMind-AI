@@ -11,7 +11,8 @@ import {
   Sparkles,
   UploadCloud,
 } from "lucide-react";
-import Navbar, { BrandLogo } from "../components/Navbar";
+import Navbar from "../components/Navbar";
+import Footer from "../components/Footer";
 import {
   BotanicalLeaves,
   HeroDocumentIllustration,
@@ -211,31 +212,7 @@ export default function LandingPage() {
       </section>
 
       {/* Footer */}
-      <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-6 px-4 py-10 sm:flex-row sm:items-center sm:px-6 lg:px-8">
-          <div>
-            <BrandLogo />
-            <p className="mt-2 text-xs text-[var(--text-secondary)]">
-              Botanical Document Intelligence powered by Gemini &amp; FAISS.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-6 text-sm text-[var(--text-secondary)]">
-            <Link to="/dashboard" className="hover:text-[var(--text-primary)]">
-              Dashboard
-            </Link>
-            <Link to="/documents" className="hover:text-[var(--text-primary)]">
-              Library
-            </Link>
-            <Link to="/chat" className="hover:text-[var(--text-primary)]">
-              AI Workspace
-            </Link>
-            <Link to="/login" className="hover:text-[var(--text-primary)]">
-              Login
-            </Link>
-          </div>
-        </div>
-      </footer>
+      <Footer />
     </div>
   );
 }
