@@ -1,4 +1,12 @@
-import { Sparkles, FileText, Cpu } from "lucide-react";
+import {
+  CheckCircle2,
+  Cpu,
+  FileText,
+  Lightbulb,
+  Search,
+  Sparkles,
+} from "lucide-react";
+import { motion, useReducedMotion } from "framer-motion";
 
 /**
  * Subtle botanical leaf corner accent matching the WELLORA-inspired DocuSense AI identity.
@@ -110,6 +118,207 @@ export function HeroDocumentIllustration() {
               <p className="text-xs font-bold tracking-wide">AI Engine</p>
               <p className="text-[10px] text-[#DCE9D9]">Gemini + FAISS</p>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Interactive SaaS product visualization for the Login Page hero (Left Section):
+ * search bar, floating PDF previews, AI processing indicator, summary card,
+ * insight notification, connected knowledge graph lines, and subtle botanical accents.
+ */
+export function LoginHeroIllustration() {
+  const prefersReducedMotion = useReducedMotion();
+
+  const floatPrimary = prefersReducedMotion
+    ? {}
+    : {
+        y: [0, -5, 0],
+        transition: { duration: 5.5, repeat: Infinity, ease: "easeInOut" },
+      };
+
+  const floatSecondary = prefersReducedMotion
+    ? {}
+    : {
+        y: [0, 4, 0],
+        transition: { duration: 6.2, repeat: Infinity, ease: "easeInOut", delay: 0.4 },
+      };
+
+  return (
+    <div
+      aria-label="DocuSense AI document intelligence workflow visualization"
+      className="sage-card relative overflow-hidden rounded-3xl p-4 sm:p-5"
+    >
+      {/* Subtle botanical framing */}
+      <BotanicalLeaves className="pointer-events-none absolute -top-3 -left-3 h-28 w-36 rotate-180 text-[#164E3D]/35 dark:text-[#DCE9D9]/20" />
+      <BotanicalLeaves className="pointer-events-none absolute -right-3 -bottom-4 h-36 w-44 text-[#164E3D]/55 dark:text-[#DCE9D9]/30" />
+
+      {/* Connected knowledge nodes SVG backdrop */}
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 600 260"
+        fill="none"
+        className="pointer-events-none absolute inset-0 h-full w-full opacity-55 dark:opacity-35"
+        preserveAspectRatio="none"
+      >
+        <path
+          d="M175 132 C 250 132, 260 95, 325 95"
+          stroke="#164E3D"
+          strokeWidth="1.5"
+          strokeDasharray="4 4"
+        />
+        <path
+          d="M195 162 C 265 162, 275 190, 345 190"
+          stroke="#C99B62"
+          strokeWidth="1.5"
+          strokeDasharray="4 4"
+        />
+        <circle cx="175" cy="132" r="3.5" fill="#164E3D" />
+        <circle cx="325" cy="95" r="3.5" fill="#C99B62" />
+        <circle cx="345" cy="190" r="3.5" fill="#164E3D" />
+      </svg>
+
+      <div className="relative z-10 space-y-3.5">
+        {/* Top Search & AI Processing Bar */}
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4 }}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/92 px-3.5 py-2.5 shadow-2xs"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]">
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
+            <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+              &ldquo;Summarize benchmark findings &amp; cite pages&rdquo;
+            </span>
+          </div>
+
+          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#164E3D] px-2.5 py-1 text-[11px] font-semibold text-white">
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-[#C99B62]"
+              aria-hidden="true"
+            />
+            <Cpu className="h-3 w-3 text-[#C99B62]" aria-hidden="true" />
+            <span>AI Indexing · Ready</span>
+          </div>
+        </motion.div>
+
+        {/* Main Layered Product Visualization */}
+        <div className="grid grid-cols-1 items-center gap-3.5 sm:grid-cols-12">
+          {/* Floating PDF Document Stack (left 7 cols) */}
+          <div className="relative pt-2 sm:col-span-7">
+            {/* Background secondary PDF sheet */}
+            <div
+              aria-hidden="true"
+              className="surface-card absolute top-0 right-3 left-4 h-24 -rotate-2 rounded-2xl opacity-75"
+            />
+
+            <motion.div
+              animate={floatPrimary}
+              whileHover={prefersReducedMotion ? undefined : { y: -3 }}
+              className="surface-card relative rounded-2xl p-4"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#164E3D] text-[#F7F5EC]">
+                    <FileText className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                      Annual_Intelligence.pdf
+                    </p>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      148 pages · FAISS vectors
+                    </p>
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-full bg-[var(--bg-sage)] px-2 py-0.5 text-[10px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
+                  Grounded
+                </span>
+              </div>
+
+              {/* Stylized Document Preview Text Lines */}
+              <div className="mt-3 space-y-2">
+                <div className="h-2 w-4/5 rounded-full bg-[var(--bg-sage)]" />
+                <div className="h-2 w-full rounded-full bg-[var(--bg-surface-muted)]" />
+                <div className="flex items-center gap-1.5">
+                  <div className="h-2 w-2/3 rounded-full bg-[#C99B62]/45" />
+                  <span className="rounded bg-[#C99B62]/20 px-1.5 py-0.5 text-[9px] font-bold text-[#164E3D] dark:text-[#D5A86E]">
+                    Match
+                  </span>
+                </div>
+                <div className="h-2 w-3/4 rounded-full bg-[var(--bg-surface-muted)]" />
+              </div>
+
+              {/* Page citation pills */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
+                    Page 4
+                  </span>
+                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
+                    Page 12
+                  </span>
+                </div>
+                <span className="text-[10px] font-semibold text-[#C99B62]">
+                  2 Citations Verified
+                </span>
+              </div>
+            </motion.div>
+          </div>
+
+          {/* Right Intelligence Stack: Summary Preview + Insight Notification (right 5 cols) */}
+          <div className="space-y-3 sm:col-span-5">
+            {/* Summary Preview Card */}
+            <motion.div
+              animate={floatSecondary}
+              whileHover={prefersReducedMotion ? undefined : { y: -2 }}
+              className="surface-card rounded-2xl p-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#164E3D] dark:text-[#DCE9D9]">
+                  <Sparkles className="h-3.5 w-3.5 text-[#C99B62]" aria-hidden="true" />
+                  Smart Summary
+                </span>
+                <span className="text-[10px] font-semibold text-[#C99B62]">
+                  Executive
+                </span>
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                Retrieval precision improved by{" "}
+                <span className="font-semibold text-[var(--text-primary)]">24%</span>{" "}
+                across multi-chapter research reports.
+              </p>
+            </motion.div>
+
+            {/* Insight Notification Card */}
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.45, delay: 0.12 }}
+              whileHover={prefersReducedMotion ? undefined : { y: -2 }}
+              className="rounded-2xl border border-[#C99B62]/45 bg-[#164E3D] p-3 text-white shadow-sm dark:bg-[#0B261E]"
+            >
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/12 text-[#C99B62]">
+                  <Lightbulb className="h-3.5 w-3.5" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-[11px] font-bold">Key Insight Ready</p>
+                    <CheckCircle2 className="h-3 w-3 text-[#DCE9D9]" aria-hidden="true" />
+                  </div>
+                  <p className="mt-0.5 text-[10px] leading-snug text-[#DCE9D9]/90">
+                    4 topics &amp; 6 verified findings linked to Page 12.
+                  </p>
+                </div>
+              </div>
+            </motion.div>
           </div>
         </div>
       </div>

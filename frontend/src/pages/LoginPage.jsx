@@ -1,37 +1,46 @@
 import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { motion } from "framer-motion";
 import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
   FileCheck2,
-  FileText,
   Leaf,
   Loader2,
   Lock,
   Mail,
+  MessageSquareText,
   Search,
   Sparkles,
 } from "lucide-react";
 import Navbar from "../components/Navbar";
-import { BotanicalLeaves } from "../components/BotanicalIllustration";
+import {
+  BotanicalLeaves,
+  LoginHeroIllustration,
+} from "../components/BotanicalIllustration";
 import { useAuth } from "../context/AuthContext";
 
 const AUTH_HIGHLIGHTS = [
   {
     icon: Search,
-    title: "Semantic Search",
-    detail: "Instant FAISS passage retrieval",
+    title: "Intelligent Document Search",
+    detail: "Semantic FAISS passage retrieval",
+  },
+  {
+    icon: MessageSquareText,
+    title: "AI-Powered Conversations",
+    detail: "Grounded Q&A across your PDFs",
   },
   {
     icon: Sparkles,
-    title: "AI Summaries",
-    detail: "Brief, detailed & executive insights",
+    title: "Smart Summaries & Insights",
+    detail: "Brief, detailed & executive takeaways",
   },
   {
     icon: FileCheck2,
-    title: "Verified Citations",
-    detail: "Page-anchored PDF provenance",
+    title: "Contextual Answers with Citations",
+    detail: "Every response anchored to PDF pages",
   },
 ];
 
@@ -97,10 +106,13 @@ export default function LoginPage() {
 
         <div className="relative z-10 mx-auto w-full max-w-7xl px-4 py-10 sm:px-6 lg:px-8 lg:py-12">
           <div className="grid grid-cols-1 items-stretch gap-10 lg:grid-cols-[minmax(0,1.22fr)_minmax(0,1fr)] lg:gap-12">
-            {/* LEFT SECTION (~55%): Hero / Branding, Illustration Space & Feature Highlights */}
-            <section
+            {/* LEFT SECTION (~55%): Hero / Branding, AI Illustration & Four Feature Highlights */}
+            <motion.section
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.45 }}
               aria-label="DocuSense AI platform overview"
-              className="flex flex-col justify-between gap-7 py-2 lg:pr-4"
+              className="flex flex-col justify-between gap-6 py-1 lg:pr-4"
             >
               <div>
                 <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-semibold tracking-wide text-[#164E3D] dark:text-[#DCE9D9]">
@@ -112,72 +124,44 @@ export default function LoginPage() {
                   <span className="text-[#C99B62]">Your Documents. Understood by AI.</span>
                 </div>
 
-                <h1 className="font-editorial mt-5 text-4xl leading-[1.08] sm:text-5xl lg:text-[52px]">
+                <h1 className="font-editorial mt-4 text-4xl leading-[1.08] sm:text-5xl lg:text-[50px]">
                   Your Documents,
                   <br />
                   Now{" "}
                   <span className="text-[#C99B62]">More Intelligent.</span>
                 </h1>
 
-                <p className="mt-4 max-w-xl text-base leading-relaxed text-[var(--text-secondary)]">
-                  Discover a smarter way to interact with your documents. Search,
-                  understand, summarize and explore your knowledge with the power of AI.
+                <p className="mt-3.5 max-w-xl text-base leading-relaxed text-[var(--text-secondary)]">
+                  Turn static documents into searchable, conversational and actionable
+                  knowledge with AI.
                 </p>
               </div>
 
-              {/* Dedicated Illustration Canvas (prepared for Phase 2 AI document illustration) */}
-              <div
-                aria-label="AI document intelligence illustration area"
-                className="sage-card relative overflow-hidden rounded-3xl p-6 sm:p-7"
-              >
-                <BotanicalLeaves className="pointer-events-none absolute -right-3 -bottom-4 h-36 w-44 text-[#164E3D]/70 dark:text-[#DCE9D9]/45" />
-                <div className="relative z-10 flex min-h-[170px] flex-col justify-between gap-5 sm:min-h-[195px]">
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-[#164E3D] dark:text-[#DCE9D9]">
-                      <FileText className="h-4 w-4 text-[#C99B62]" aria-hidden="true" />
-                      Document Intelligence Canvas
-                    </span>
-                    <span className="rounded-full bg-[var(--bg-surface)]/85 px-2.5 py-1 text-[11px] font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
-                      Gemini + FAISS
-                    </span>
-                  </div>
+              {/* Custom SaaS Product Illustration */}
+              <LoginHeroIllustration />
 
-                  {/* Balanced structural frame placeholder for Phase 2 illustration */}
-                  <div className="surface-card rounded-2xl border-dashed p-4 sm:p-5">
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#164E3D] text-[#F7F5EC]">
-                        <Sparkles className="h-5 w-5 text-[#C99B62]" aria-hidden="true" />
-                      </div>
-                      <div className="min-w-0 flex-1 space-y-2">
-                        <div className="h-2.5 w-2/3 rounded-full bg-[var(--bg-sage)]" />
-                        <div className="h-2 w-full rounded-full bg-[var(--bg-surface-muted)]" />
-                        <div className="h-2 w-4/5 rounded-full bg-[var(--bg-surface-muted)]" />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Feature Highlight Strip */}
-              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+              {/* Four Feature Highlights */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {AUTH_HIGHLIGHTS.map(({ icon: Icon, title, detail }) => (
                   <div
                     key={title}
-                    className="surface-card rounded-2xl p-4"
+                    className="surface-card flex items-start gap-3 rounded-2xl p-3.5 transition-transform duration-200 hover:-translate-y-0.5"
                   >
-                    <div className="mb-2.5 flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]">
                       <Icon className="h-4 w-4" aria-hidden="true" />
                     </div>
-                    <h2 className="text-sm font-bold text-[var(--text-primary)]">
-                      {title}
-                    </h2>
-                    <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                      {detail}
-                    </p>
+                    <div className="min-w-0">
+                      <h2 className="text-xs font-bold text-[var(--text-primary)] sm:text-sm">
+                        {title}
+                      </h2>
+                      <p className="mt-0.5 text-xs leading-snug text-[var(--text-secondary)]">
+                        {detail}
+                      </p>
+                    </div>
                   </div>
                 ))}
               </div>
-            </section>
+            </motion.section>
 
             {/* RIGHT SECTION (~45%): Subtle Decorative Container + Centered Auth Card */}
             <section
