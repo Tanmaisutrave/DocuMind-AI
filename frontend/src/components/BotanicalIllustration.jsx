@@ -149,19 +149,20 @@ export function LoginHeroIllustration() {
 
   return (
     <div
-      aria-label="DocuSense AI document intelligence workflow visualization"
-      className="sage-card relative overflow-hidden rounded-3xl p-4 sm:p-5"
+      role="img"
+      aria-label="DocuSense AI document intelligence workflow showing semantic search, PDF page citations, smart summary, and key insight extraction"
+      className="sage-card relative overflow-hidden rounded-3xl p-4 md:p-4 lg:p-5"
     >
-      {/* Subtle botanical framing */}
-      <BotanicalLeaves className="pointer-events-none absolute -top-3 -left-3 h-28 w-36 rotate-180 text-[#164E3D]/35 dark:text-[#DCE9D9]/20" />
-      <BotanicalLeaves className="pointer-events-none absolute -right-3 -bottom-4 h-36 w-44 text-[#164E3D]/55 dark:text-[#DCE9D9]/30" />
+      {/* Subtle botanical framing (simplified on mobile) */}
+      <BotanicalLeaves className="pointer-events-none absolute -top-3 -left-3 hidden h-28 w-36 rotate-180 text-[#164E3D]/35 sm:block dark:text-[#DCE9D9]/20" />
+      <BotanicalLeaves className="pointer-events-none absolute -right-3 -bottom-4 h-28 w-36 text-[#164E3D]/45 sm:h-36 sm:w-44 sm:text-[#164E3D]/55 dark:text-[#DCE9D9]/25 dark:sm:text-[#DCE9D9]/30" />
 
-      {/* Connected knowledge nodes SVG backdrop */}
+      {/* Connected knowledge nodes SVG backdrop (hidden on mobile to reduce visual clutter) */}
       <svg
         aria-hidden="true"
         viewBox="0 0 600 260"
         fill="none"
-        className="pointer-events-none absolute inset-0 h-full w-full opacity-55 dark:opacity-35"
+        className="pointer-events-none absolute inset-0 hidden h-full w-full opacity-55 lg:block dark:opacity-35"
         preserveAspectRatio="none"
       >
         <path
@@ -209,13 +210,13 @@ export function LoginHeroIllustration() {
         </motion.div>
 
         {/* Main Layered Product Visualization */}
-        <div className="grid grid-cols-1 items-center gap-3.5 sm:grid-cols-12">
-          {/* Floating PDF Document Stack (left 7 cols) */}
-          <div className="relative pt-2 sm:col-span-7">
-            {/* Background secondary PDF sheet */}
+        <div className="grid grid-cols-1 items-center gap-3.5 sm:grid-cols-12 md:grid-cols-1 lg:grid-cols-12">
+          {/* Floating PDF Document Stack (7 cols on sm/lg+) */}
+          <div className="relative pt-1 sm:col-span-7 sm:pt-2 md:col-span-1 lg:col-span-7">
+            {/* Background secondary PDF sheet (hidden on mobile for clarity) */}
             <div
               aria-hidden="true"
-              className="surface-card absolute top-0 right-3 left-4 h-24 -rotate-2 rounded-2xl opacity-75"
+              className="surface-card absolute top-0 right-3 left-4 hidden h-24 -rotate-2 rounded-2xl opacity-75 sm:block"
             />
 
             <motion.div
@@ -265,15 +266,15 @@ export function LoginHeroIllustration() {
                     Page 12
                   </span>
                 </div>
-                <span className="text-[10px] font-semibold text-[#C99B62]">
+                <span className="text-[10px] font-semibold text-[#8A602B] dark:text-[#D5A86E]">
                   2 Citations Verified
                 </span>
               </div>
             </motion.div>
           </div>
 
-          {/* Right Intelligence Stack: Summary Preview + Insight Notification (right 5 cols) */}
-          <div className="space-y-3 sm:col-span-5">
+          {/* Right Intelligence Stack: Summary Preview + Insight Notification */}
+          <div className="space-y-3 sm:col-span-5 md:col-span-1 lg:col-span-5">
             {/* Summary Preview Card */}
             <motion.div
               animate={floatSecondary}
@@ -285,7 +286,7 @@ export function LoginHeroIllustration() {
                   <Sparkles className="h-3.5 w-3.5 text-[#C99B62]" aria-hidden="true" />
                   Smart Summary
                 </span>
-                <span className="text-[10px] font-semibold text-[#C99B62]">
+                <span className="text-[10px] font-semibold text-[#8A602B] dark:text-[#D5A86E]">
                   Executive
                 </span>
               </div>

@@ -48,6 +48,17 @@ test("21. Phase 1 & 2 LoginPage keeps 55/45 layout, renders hero highlights & il
   assert.match(illusSrc, /export function LoginHeroIllustration/);
   assert.match(illusSrc, /overflow-hidden/);
   assert.match(illusSrc, /useReducedMotion/);
+
+  // Phase 4 responsive, contrast, and accessibility checks
+  assert.match(loginSrc, /md:grid-cols-\[minmax\(0,1\.08fr\)_minmax\(0,1fr\)\]/);
+  assert.match(loginSrc, /order-2[\s\S]*md:order-1/);
+  assert.match(loginSrc, /order-1[\s\S]*md:order-2/);
+  assert.match(loginSrc, /min-h-\[44px\]/);
+  assert.match(loginSrc, /min-h-\[46px\]/);
+  assert.match(loginSrc, /useReducedMotion/);
+  assert.match(loginSrc, /<footer\b/);
+  assert.match(illusSrc, /role="img"/);
+  assert.match(illusSrc, /hidden[\s\S]*lg:block/);
 });
 
 test("22. Phase 3 Auth Card renders required copy, password visibility toggle, and registration link", () => {
