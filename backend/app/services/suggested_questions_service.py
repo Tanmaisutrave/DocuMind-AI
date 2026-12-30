@@ -36,7 +36,7 @@ ALLOWED_CATEGORIES: tuple[str, ...] = (
     "Evidence & Numbers",
 )
 
-_QUESTIONS_SYSTEM_PROMPT = """You are DocuMind AI, an educational and analytical question generator.
+_QUESTIONS_SYSTEM_PROMPT = """You are DocuSense AI, an educational and analytical question generator.
 
 Generate 5 to 10 diverse, insightful questions that are strictly answerable using the supplied <source> document text.
 

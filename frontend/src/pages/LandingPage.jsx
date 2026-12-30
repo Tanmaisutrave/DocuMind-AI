@@ -87,6 +87,9 @@ export default function LandingPage() {
             transition={{ duration: 0.45 }}
             className="lg:col-span-6"
           >
+            <p className="mb-3 text-xs font-bold uppercase tracking-[0.16em] text-[#164E3D] dark:text-[#C99B62]">
+              Your Documents. Understood by AI.
+            </p>
             <h1 className="font-editorial text-5xl leading-[1.05] sm:text-6xl lg:text-[64px]">
               Your Documents.
               <br />
@@ -96,8 +99,9 @@ export default function LandingPage() {
             </h1>
 
             <p className="mt-5 max-w-xl text-base leading-relaxed text-[var(--text-secondary)] sm:text-lg">
-              An intelligent RAG-powered document assistant to search, understand,
-              summarize, and explore your PDFs with verifiable page citations.
+              DocuSense AI is an AI-powered document intelligence platform to upload
+              PDFs, search content, ask questions, generate summaries, extract
+              insights, and verify answers with source citations.
             </p>
 
             <div className="mt-8 flex flex-wrap items-center gap-3.5">
@@ -190,13 +194,13 @@ export default function LandingPage() {
           <div className="relative z-10 flex flex-col justify-between gap-6 md:flex-row md:items-center">
             <div className="max-w-2xl">
               <p className="text-xs font-bold uppercase tracking-widest text-[#164E3D] dark:text-[#C99B62]">
-                About DocuMind AI
+                About DocuSense AI
               </p>
               <h2 className="font-editorial mt-2 text-3xl sm:text-4xl">
                 Built for clarity, provenance, and focused reading
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-                Instead of opaque answers, DocuMind AI pairs Google Gemini with local FAISS
+                Instead of opaque answers, DocuSense AI pairs Google Gemini with local FAISS
                 vector retrieval and page-anchored PDF inspection so every answer remains traceable.
               </p>
             </div>

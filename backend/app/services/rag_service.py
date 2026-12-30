@@ -44,7 +44,7 @@ from app.services.indexing_service import SearchResultItem, semantic_search_docu
 
 logger = logging.getLogger(__name__)
 
-RAG_SYSTEM_PROMPT = """You are DocuMind AI, a grounded document intelligence assistant.
+RAG_SYSTEM_PROMPT = """You are DocuSense AI, a grounded document intelligence assistant.
 
 Follow these rules strictly:
 1. Answer the user's question using ONLY the facts provided inside the <source> blocks below.

@@ -106,7 +106,7 @@ def _seed_indexed_doc(
                     "document_id": doc_id,
                     "owner_id": owner_id,
                     "page_number": 1,
-                    "content": "DocuMind retry subsystem handles upstream spikes safely.",
+                    "content": "DocuSense retry subsystem handles upstream spikes safely.",
                     "char_count": 70,
                 },
                 {

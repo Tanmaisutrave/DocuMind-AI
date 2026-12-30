@@ -1,1 +1,1 @@
-"""DocuMind AI backend application package."""
+"""DocuSense AI backend application package."""

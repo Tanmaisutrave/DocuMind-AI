@@ -9,7 +9,7 @@ export function BrandLogo({ inverted = false }) {
     <Link
       to="/"
       className="inline-flex items-center gap-2.5 focus-visible:rounded-lg"
-      aria-label="DocuMind AI Home"
+      aria-label="DocuSense AI Home"
     >
       <span
         className={`flex h-9 w-9 items-center justify-center rounded-xl transition-transform duration-200 hover:scale-105 ${
@@ -25,7 +25,7 @@ export function BrandLogo({ inverted = false }) {
           inverted ? "text-white" : "text-[var(--text-primary)]"
         }`}
       >
-        DocuMind <span className="font-semibold text-[#C99B62]">AI</span>
+        DocuSense <span className="font-semibold text-[#C99B62]">AI</span>
       </span>
     </Link>
   );

@@ -29,7 +29,7 @@ export default function App() {
           <Suspense
             fallback={
               <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)]">
-                <LoadingIndicator label="Loading DocuMind AI..." variant="page" />
+                <LoadingIndicator label="Loading DocuSense AI..." variant="page" />
               </div>
             }
           >

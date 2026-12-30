@@ -56,7 +56,7 @@ export default function ProfilePage() {
       <div>
         <h1 className="font-editorial text-3xl sm:text-4xl">User Profile</h1>
         <p className="mt-1 text-sm text-[var(--text-secondary)]">
-          Manage your authenticated DocuMind AI account and security details.
+          Manage your authenticated DocuSense AI account and security details.
         </p>
       </div>
 

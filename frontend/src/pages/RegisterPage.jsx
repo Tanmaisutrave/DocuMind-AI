@@ -76,7 +76,7 @@ export default function RegisterPage() {
             Create your workspace
           </h1>
           <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-            Organize PDFs, run semantic search, and save grounded AI conversations.
+            Join DocuSense AI to organize PDFs, run semantic search, and save grounded AI conversations.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>

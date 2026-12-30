@@ -2,13 +2,16 @@
 
 from fastapi.testclient import TestClient
 
+from app.core.config import Settings, settings
+from app.main import create_application
+
 
 def test_root_endpoint(client: TestClient) -> None:
     """Root endpoint returns service metadata and API navigation links."""
     response = client.get("/")
     assert response.status_code == 200
     data = response.json()
-    assert data["service"] == "DocuMind AI"
+    assert data["service"] == settings.APP_NAME
     assert data["docs_url"] == "/docs"
     assert data["health_url"] == "/health"
     assert data["api_v1_prefix"] == "/api/v1"
@@ -20,7 +23,7 @@ def test_health_endpoint_root(client: TestClient) -> None:
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "ok"
-    assert data["service"] == "DocuMind AI"
+    assert data["service"] == settings.APP_NAME
     assert data["gemini"]["chat_model"]
     assert data["gemini"]["embedding_model"]
     assert data["mongodb"] is not None
@@ -50,8 +53,13 @@ def test_swagger_docs_and_openapi(client: TestClient) -> None:
     openapi_response = client.get("/openapi.json")
     assert openapi_response.status_code == 200
     schema = openapi_response.json()
-    assert schema["info"]["title"] == "DocuMind AI"
+    assert schema["info"]["title"] == settings.APP_NAME
     assert "/api/v1/health" in schema["paths"]
+
+    default_app = create_application(Settings(_env_file=None, MONGODB_URI=""))
+    with TestClient(default_app) as default_client:
+        default_schema = default_client.get("/openapi.json").json()
+        assert default_schema["info"]["title"] == "DocuSense AI"
 
 
 def test_cors_headers_for_configured_frontend(client: TestClient) -> None:

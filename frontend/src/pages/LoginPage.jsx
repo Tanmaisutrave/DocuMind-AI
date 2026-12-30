@@ -59,7 +59,7 @@ export default function LoginPage() {
             Welcome Back
           </p>
           <h1 className="font-editorial mt-1 text-3xl sm:text-4xl">
-            Sign in to DocuMind AI
+            Sign in to DocuSense AI
           </h1>
           <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
             Access your private PDF library, saved conversations, and AI insights.

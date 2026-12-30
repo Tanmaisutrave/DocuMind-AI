@@ -578,7 +578,7 @@ export default function AIChatWorkspacePage() {
 
           <div className="min-w-0">
             <h1 className="truncate text-base font-bold sm:text-lg">
-              {activeSessionObj ? activeSessionObj.title : "Chat with DocuMind AI"}
+              {activeSessionObj ? activeSessionObj.title : "Chat with DocuSense AI"}
             </h1>
             <p className="text-xs text-[var(--text-secondary)]">
               {askAllMode

@@ -7,7 +7,7 @@ export const DEMO_USER = {
   name: "Tanmai Sutrave",
   firstName: "Tanmai",
   initials: "TS",
-  email: "tanmai@documind.ai",
+  email: "tanmai@docusense.ai",
   role: "AI Researcher",
   workspace: "Personal Research Lab",
   joinedDate: "August 2026",

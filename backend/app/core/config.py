@@ -76,7 +76,7 @@ def _validate_strict_frontend_url(frontend_url: str) -> None:
 
 
 class Settings(BaseSettings):
-    """Centralized configuration for the DocuMind AI backend."""
+    """Centralized configuration for the DocuSense AI backend."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     )
 
     # Application metadata
-    APP_NAME: str = "DocuMind AI"
+    APP_NAME: str = "DocuSense AI"
     APP_VERSION: str = "0.1.0"
     ENVIRONMENT: Literal["development", "staging", "production"] = "development"
     DEBUG: bool = True

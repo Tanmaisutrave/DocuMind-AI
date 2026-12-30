@@ -1,4 +1,4 @@
-"""FastAPI application entry point for DocuMind AI."""
+"""FastAPI application entry point for DocuSense AI."""
 
 from contextlib import asynccontextmanager
 import logging
@@ -57,7 +57,7 @@ def create_application(cfg: Settings | None = None) -> FastAPI:
         title=active_cfg.APP_NAME,
         version=active_cfg.APP_VERSION,
         description=(
-            "DocuMind AI backend API for AI-powered PDF document intelligence, "
+            "DocuSense AI backend API for AI-powered PDF document intelligence, "
             "semantic search, and grounded RAG Q&A."
         ),
         docs_url=None if disable_api_docs else "/docs",

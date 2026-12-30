@@ -26,7 +26,7 @@ from app.services.intelligence_utils import (
 )
 from app.services.rag_service import ChatModelClient, _format_excerpt
 
-_COMPARISON_SYSTEM_PROMPT = """You are DocuMind AI, a rigorous multi-document comparison analyst.
+_COMPARISON_SYSTEM_PROMPT = """You are DocuSense AI, a rigorous multi-document comparison analyst.
 
 Compare the provided documents using ONLY the supplied <source> excerpts.
 Rules:

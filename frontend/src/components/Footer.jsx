@@ -122,7 +122,7 @@ export default function Footer() {
             <div className="max-w-2xl">
               <p className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.16em] text-[#DCE9D9]">
                 <Leaf className="h-3.5 w-3.5 text-[#C99B62]" aria-hidden="true" />
-                DocuMind AI Workspace
+                DocuSense AI Workspace
               </p>
               <h2 className="font-editorial mt-2.5 text-2xl leading-tight text-white sm:text-3xl lg:text-[34px]">
                 Make every document easier to understand.
@@ -157,18 +157,18 @@ export default function Footer() {
             <Link
               to="/"
               className="inline-flex items-center gap-3 focus-visible:rounded-xl"
-              aria-label="DocuMind AI Home"
+              aria-label="DocuSense AI Home"
             >
               <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#164E3D] text-[#F7F5EC] ring-1 ring-[#C99B62]/30 transition-transform duration-200 hover:scale-105">
                 <BookOpenCheck className="h-6 w-6" aria-hidden="true" />
               </span>
               <span className="text-xl font-bold tracking-tight text-[var(--text-primary)]">
-                DocuMind <span className="font-semibold text-[#C99B62]">AI</span>
+                DocuSense <span className="font-semibold text-[#C99B62]">AI</span>
               </span>
             </Link>
 
             <p className="mt-4 text-sm font-semibold text-[#164E3D] dark:text-[#DCE9D9]">
-              Botanical Document Intelligence powered by Gemini &amp; FAISS.
+              Your Documents. Understood by AI.
             </p>
 
             <p className="mt-2.5 max-w-sm text-sm leading-relaxed text-[var(--text-secondary)]">
@@ -216,7 +216,7 @@ export default function Footer() {
           <p>
             &copy; {currentYear}{" "}
             <span className="font-semibold text-[var(--text-primary)]">
-              DocuMind AI
+              DocuSense AI
             </span>
             . All rights reserved.
           </p>

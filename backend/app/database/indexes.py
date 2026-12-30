@@ -1,4 +1,4 @@
-"""Idempotent MongoDB index definitions for all DocuMind AI collections."""
+"""Idempotent MongoDB index definitions for all DocuSense AI collections."""
 
 from typing import Final
 

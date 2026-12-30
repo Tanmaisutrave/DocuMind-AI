@@ -14,8 +14,9 @@ from app.database.mongo import create_async_mongo_client
 
 
 def test_settings_defaults_and_validation() -> None:
-    """Settings load cleanly with gemini-3.8-flash default, optional SUMMARY_CHAT_MODEL, and CORS normalization."""
+    """Settings load cleanly with DocuSense AI and gemini-3.8-flash defaults, optional SUMMARY_CHAT_MODEL, and CORS normalization."""
     defaults = Settings(_env_file=None)
+    assert defaults.APP_NAME == "DocuSense AI"
     assert defaults.GEMINI_CHAT_MODEL == "gemini-3.8-flash"
     assert defaults.GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
     assert defaults.SUMMARY_CHAT_MODEL is None

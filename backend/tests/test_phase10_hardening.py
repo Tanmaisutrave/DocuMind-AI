@@ -277,11 +277,11 @@ def test_complete_20_step_authenticated_user_journey(
             # 1-2. Register & Log in User 1
             assert client.post(
                 "/api/v1/auth/register",
-                json={"full_name": "User One", "email": "u1@documind.ai", "password": "Password123!"},
+                json={"full_name": "User One", "email": "u1@docusense.ai", "password": "Password123!"},
             ).status_code == 201
             login1 = client.post(
                 "/api/v1/auth/login",
-                json={"email": "u1@documind.ai", "password": "Password123!"},
+                json={"email": "u1@docusense.ai", "password": "Password123!"},
             )
             assert login1.status_code == 200
             token1 = login1.json()["access_token"]
@@ -381,7 +381,7 @@ def test_complete_20_step_authenticated_user_journey(
             # 17-18. Log in again & verify persistence
             login1_again = client.post(
                 "/api/v1/auth/login",
-                json={"email": "u1@documind.ai", "password": "Password123!"},
+                json={"email": "u1@docusense.ai", "password": "Password123!"},
             )
             h1_new = {"Authorization": f"Bearer {login1_again.json()['access_token']}"}
             client.cookies.clear()
@@ -391,11 +391,11 @@ def test_complete_20_step_authenticated_user_journey(
             # 19-20. Register User 2 & verify total isolation
             assert client.post(
                 "/api/v1/auth/register",
-                json={"full_name": "User Two", "email": "u2@documind.ai", "password": "Password123!"},
+                json={"full_name": "User Two", "email": "u2@docusense.ai", "password": "Password123!"},
             ).status_code == 201
             login2 = client.post(
                 "/api/v1/auth/login",
-                json={"email": "u2@documind.ai", "password": "Password123!"},
+                json={"email": "u2@docusense.ai", "password": "Password123!"},
             )
             h2 = {"Authorization": f"Bearer {login2.json()['access_token']}"}
             client.cookies.clear()

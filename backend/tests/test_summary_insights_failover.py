@@ -69,7 +69,7 @@ def _seed_doc(
     doc_id = str(uuid4())
     stored = f"{doc_id}.pdf"
     (upload_dir / stored).write_bytes(b"%PDF-1.4\n%sumfailover")
-    doc_pages = pages or [(1, "DocuMind revenue reached $4.2M with 99.9% reliability.")]
+    doc_pages = pages or [(1, "DocuSense revenue reached $4.2M with 99.9% reliability.")]
     now = datetime.now(timezone.utc)
     asyncio.run(
         mongo_db[DOCUMENTS_COLLECTION].insert_one(
@@ -721,7 +721,7 @@ def test_insights_and_suggested_questions_failover_and_preserve_citations_and_pe
     doc_id = _seed_doc(
         mongo_db,
         tmp_path,
-        pages=[(1, "DocuMind processed 1200 documents with 99.9% uptime in 2026.")],
+        pages=[(1, "DocuSense processed 1200 documents with 99.9% uptime in 2026.")],
     )
     err_503 = _make_sdk_error(503, "UNAVAILABLE")
 
@@ -754,7 +754,7 @@ def test_insights_and_suggested_questions_failover_and_preserve_citations_and_pe
                         ],
                         "key_facts": ["Processed 1200 documents."],
                         "conclusions": ["Platform meets SLA targets."],
-                        "named_entities": ["DocuMind"],
+                        "named_entities": ["DocuSense"],
                         "dates_and_numbers": ["2026", "99.9%"],
                     }
                 )
@@ -790,7 +790,7 @@ def test_insights_and_suggested_questions_failover_and_preserve_citations_and_pe
                 content=json.dumps(
                     {
                         "questions": [
-                            {"question": "What uptime did DocuMind achieve in 2026", "category": "Evidence & Numbers"},
+                            {"question": "What uptime did DocuSense achieve in 2026", "category": "Evidence & Numbers"},
                             {"question": "How many documents were processed?", "category": "Important Facts"},
                         ]
                     }

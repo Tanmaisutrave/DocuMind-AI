@@ -26,7 +26,7 @@ from app.services.intelligence_utils import (
 )
 from app.services.rag_service import ChatModelClient
 
-_INSIGHTS_SYSTEM_PROMPT = """You are DocuMind AI, an information extraction engine.
+_INSIGHTS_SYSTEM_PROMPT = """You are DocuSense AI, an information extraction engine.
 
 Extract structured intelligence ONLY from the supplied <source> text.
 Rules:

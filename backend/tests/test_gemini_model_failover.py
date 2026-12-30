@@ -111,7 +111,7 @@ def _seed_doc(mongo_db: InMemoryAsyncMongoDatabase, tmp_path: Path, owner_id: st
                 "document_id": doc_id,
                 "owner_id": owner_id,
                 "page_number": 1,
-                "content": "DocuMind primary revenue reached $4.2M with 99.9% uptime SLA.",
+                "content": "DocuSense primary revenue reached $4.2M with 99.9% uptime SLA.",
                 "char_count": 63,
             }
         )

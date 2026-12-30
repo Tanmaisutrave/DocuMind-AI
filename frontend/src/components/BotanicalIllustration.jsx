@@ -1,7 +1,7 @@
 import { Sparkles, FileText, Cpu } from "lucide-react";
 
 /**
- * Subtle botanical leaf corner accent matching the WELLORA-inspired DocuMind AI identity.
+ * Subtle botanical leaf corner accent matching the WELLORA-inspired DocuSense AI identity.
  */
 export function BotanicalLeaves({ className = "" }) {
   return (

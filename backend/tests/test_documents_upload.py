@@ -133,7 +133,7 @@ def test_upload_extract_list_detail_stream_and_delete_pdf(
             "FAISS Vector Indexing on Page Two.",
         ],
         title="ML Handbook",
-        author="DocuMind Author",
+        author="DocuSense Author",
     )
 
     upload_resp = client.post(
@@ -151,7 +151,7 @@ def test_upload_extract_list_detail_stream_and_delete_pdf(
     assert doc["page_count"] == 2
     assert doc["processing_status"] == "processed"
     assert doc["pdf_title"] == "ML Handbook"
-    assert doc["pdf_author"] == "DocuMind Author"
+    assert doc["pdf_author"] == "DocuSense Author"
     assert doc["extracted_char_count"] > 0
 
     stored_file = upload_dir / f"{doc_id}.pdf"

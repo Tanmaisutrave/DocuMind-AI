@@ -306,7 +306,7 @@ def test_structured_insights_and_valid_page_citations(
         doc_id="10000000-0000-0000-0000-000000000004",
         filename="insights_doc.pdf",
         pages=[
-            (1, "DocuMind uses FastAPI and MongoDB in 2026."),
+            (1, "DocuSense uses FastAPI and MongoDB in 2026."),
             (2, ""),
             (3, "Accuracy increased by 15% with FAISS indexing."),
         ],
@@ -326,7 +326,7 @@ def test_structured_insights_and_valid_page_citations(
             ],
             "key_facts": ["Built on FastAPI and MongoDB."],
             "conclusions": ["FAISS accelerates semantic retrieval."],
-            "named_entities": ["DocuMind", "FastAPI", "MongoDB"],
+            "named_entities": ["DocuSense", "FastAPI", "MongoDB"],
             "dates_and_numbers": ["2026", "15%"],
         }
     )

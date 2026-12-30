@@ -17,7 +17,8 @@ test("20. Landing page Footer defines valid routes, sections, CTA copy, and no p
   assert.match(landingSrc, /<Footer\s*\/>/);
 
   // Required brand & CTA copy
-  assert.match(footerSrc, /Botanical Document Intelligence powered by Gemini &amp; FAISS\./);
+  assert.match(footerSrc, /DocuSense AI/);
+  assert.match(footerSrc, /Your Documents\. Understood by AI\./);
   assert.match(footerSrc, /Make every document easier to understand\./);
   assert.match(
     footerSrc,

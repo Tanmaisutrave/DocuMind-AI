@@ -1,6 +1,6 @@
-# DocuMind AI — Production Configuration Guide
+# DocuSense AI — Production Configuration Guide
 
-This guide covers environment configuration, MongoDB Atlas setup, storage persistence, security controls, and startup/operations for running **DocuMind AI** in production.
+This guide covers environment configuration, MongoDB Atlas setup, storage persistence, security controls, and startup/operations for running **DocuSense AI** in production.
 
 ## 1. Backend Environment (`backend/.env`)
 

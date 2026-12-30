@@ -136,7 +136,7 @@ SUMMARY_STYLE_GUIDANCE: dict[SummaryType, str] = {
     ),
 }
 
-_DIRECT_SUMMARY_SYSTEM = """You are DocuMind AI, an accurate document summarization assistant.
+_DIRECT_SUMMARY_SYSTEM = """You are DocuSense AI, an accurate document summarization assistant.
 
 Rules:
 1. Summarize ONLY facts explicitly supported by the supplied <source> document text.
@@ -150,7 +150,7 @@ Respond strictly as JSON:
   "summary": "Your factual summary text."
 }}"""
 
-_MAP_SUMMARY_SYSTEM = """You are DocuMind AI. Summarize this section of a longer PDF accurately.
+_MAP_SUMMARY_SYSTEM = """You are DocuSense AI. Summarize this section of a longer PDF accurately.
 
 Rules:
 1. Capture the section's main purpose, important facts, numerical findings, names, methodology, and conclusions.
@@ -162,7 +162,7 @@ Respond strictly as JSON:
   "section_summary": "Concise factual section summary."
 }}"""
 
-_INTERMEDIATE_REDUCE_SYSTEM = """You are DocuMind AI. Consolidate multiple consecutive section summaries into a compact group summary.
+_INTERMEDIATE_REDUCE_SYSTEM = """You are DocuSense AI. Consolidate multiple consecutive section summaries into a compact group summary.
 
 Rules:
 1. Preserve key themes, important names, numerical findings, methodology, [Page X] references, and conclusions.
@@ -173,7 +173,7 @@ Respond strictly as JSON:
   "section_summary": "Consolidated factual group summary."
 }}"""
 
-_REDUCE_SUMMARY_SYSTEM = """You are DocuMind AI. Synthesize the section summaries of a long document into one cohesive final summary covering the entire document.
+_REDUCE_SUMMARY_SYSTEM = """You are DocuSense AI. Synthesize the section summaries of a long document into one cohesive final summary covering the entire document.
 
 Rules:
 1. Rely ONLY on the provided section summaries. Do NOT invent facts.

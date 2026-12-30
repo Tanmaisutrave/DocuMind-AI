@@ -17,7 +17,7 @@ def _valid_deployed_kwargs(**overrides) -> dict:
         "SECRET_KEY": "fixture-secret-key-alpha-beta-gamma-0123456789",
         "MONGODB_URI": "mongodb+srv://cluster0.example.mongodb.net/",
         "GEMINI_API_KEY": "fixture-gemini-token-nonreal-012345",
-        "FRONTEND_URL": "https://documind.example.com",
+        "FRONTEND_URL": "https://docusense.example.com",
     }
     base.update(overrides)
     return base
@@ -130,14 +130,14 @@ def test_p12_staging_sets_secure_httponly_cookies_and_preserves_csrf(
 def test_p12_production_frontend_url_https_localhost_and_wildcard_validation() -> None:
     """Staging and production require strict non-wildcard non-loopback HTTPS FRONTEND_URL."""
     valid_prod = Settings(**_valid_deployed_kwargs())
-    assert valid_prod.cors_origins == ["https://documind.example.com"]
+    assert valid_prod.cors_origins == ["https://docusense.example.com"]
     assert "*" not in valid_prod.cors_origins
 
     for bad_origin in (
         "",
         "*",
         "https://*",
-        "http://documind.example.com",
+        "http://docusense.example.com",
         "https://localhost:5173",
         "http://localhost:5173",
         "https://127.0.0.1:5173",

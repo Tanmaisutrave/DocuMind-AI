@@ -250,7 +250,7 @@ def test_m6_summaries_insights_questions_lifecycle_staleness_and_failures(
                 ],
                 "key_facts": ["Fact 1"],
                 "conclusions": ["Conclusion 1"],
-                "named_entities": ["DocuMind"],
+                "named_entities": ["DocuSense"],
                 "dates_and_numbers": ["15%"],
             }
         )

@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for DocuMind AI backend tests."""
+"""Shared pytest fixtures for DocuSense AI backend tests."""
 
 from collections.abc import Generator
 
