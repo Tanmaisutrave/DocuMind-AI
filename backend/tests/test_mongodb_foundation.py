@@ -6,6 +6,7 @@ from live MongoDB integration tests (executed only when a real MongoDB instance 
 
 import asyncio
 from datetime import datetime, timezone
+import logging
 import os
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,7 +16,16 @@ from fastapi.testclient import TestClient
 import pytest
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
+from pymongo.errors import (
+    AutoReconnect,
+    ConfigurationError as PyMongoConfigurationError,
+    ConnectionFailure,
+    DuplicateKeyError,
+    NetworkTimeout,
+    OperationFailure,
+    PyMongoError,
+    ServerSelectionTimeoutError,
+)
 
 from app.core.config import Settings, settings
 from app.core.exceptions import AppException, ConfigurationError, register_exception_handlers
@@ -427,6 +437,169 @@ def test_pymongo_and_duplicate_key_exception_handlers_hide_sensitive_details() -
         r_app = client.get("/boom-app")
         assert r_app.status_code == 409
         assert r_app.json()["error"]["code"] == "email_already_registered"
+
+
+def test_successful_startup_logs_info_without_warnings_and_configures_tls_ca_appropriately(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Healthy startup succeeds without warning logs; certifi CA applies only to TLS/SRV URIs."""
+    fake_client = FakeAsyncMongoClient()
+    monkeypatch.setattr("app.database.mongo.create_async_mongo_client", lambda _cfg=None: fake_client)
+    monkeypatch.setattr(settings, "MONGODB_URI", "mongodb+srv://cluster.example.mongodb.net/")
+    monkeypatch.setattr(settings, "MONGODB_DB_NAME", "documind_ai")
+
+    with caplog.at_level(logging.INFO, logger="app.database.mongo"):
+        app = create_application()
+        with TestClient(app) as client:
+            liveness = client.get("/health")
+            assert liveness.status_code == 200
+            # /health without probe_db does not perform extra database pings
+            assert fake_client.admin.ping_count == 1
+            ready = client.get("/ready")
+            assert ready.status_code == 200
+            assert fake_client.admin.ping_count == 2
+            assert ready.json()["mongodb"]["indexes_ready"] is True
+
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+    infos = [r.message for r in caplog.records if r.levelno == logging.INFO]
+    assert any("MongoDB startup ping succeeded" in msg for msg in infos)
+
+    # Verify tlsCAFile helper behavior for SRV vs explicit CA vs plain local URI
+    from app.database.mongo import _should_use_certifi_ca
+
+    assert _should_use_certifi_ca("mongodb+srv://cluster0.example.mongodb.net/") is True
+    assert _should_use_certifi_ca("mongodb://127.0.0.1:27017/?tls=true") is True
+    assert _should_use_certifi_ca("mongodb+srv://cluster0.example.mongodb.net/?tlsCAFile=/tmp/ca.pem") is False
+    assert _should_use_certifi_ca("mongodb://127.0.0.1:27017") is False
+
+
+def test_startup_ping_preserves_server_selection_tls_and_dns_diagnostics_without_secret_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Wait headroom lets PyMongo ServerSelectionTimeoutError surface instead of raw TimeoutError."""
+    cfg = Settings(
+        MONGODB_URI="mongodb+srv://atlasuser:TopSecretPass99@cluster0.example.mongodb.net/",
+        MONGODB_DB_NAME="documind_ai",
+        MONGODB_CONNECT_TIMEOUT_MS=200,
+        MONGODB_SERVER_SELECTION_TIMEOUT_MS=200,
+    )
+
+    class ErrorAdmin:
+        def __init__(self, exc: BaseException, delay: float = 0.0) -> None:
+            self.exc = exc
+            self.delay = delay
+            self.calls = 0
+
+        async def command(self, cmd: str):
+            assert cmd == "ping"
+            self.calls += 1
+            if self.delay > 0:
+                await asyncio.sleep(self.delay)
+            raise self.exc
+
+    async def _run() -> None:
+        # 1) Delay > serverSelectionTimeoutMS (0.2s) yet < outer headroom (0.7s) preserves ServerSelectionTimeoutError
+        tls_exc = ServerSelectionTimeoutError(
+            "SSL handshake failed: mongodb+srv://atlasuser:TopSecretPass99@host:27017 [SSL: TLSV1_ALERT_INTERNAL_ERROR]"
+        )
+        tls_client = FakeAsyncMongoClient()
+        tls_client.admin = ErrorAdmin(tls_exc, delay=0.25)  # type: ignore[assignment]
+        monkeypatch.setattr("app.database.mongo.create_async_mongo_client", lambda _cfg=None: tls_client)
+
+        manager = MongoLifecycleManager(cfg=cfg)
+        with caplog.at_level(logging.WARNING, logger="app.database.mongo"):
+            state, latency = await manager.ping()
+        assert state == "unavailable"
+        assert latency is None
+        assert manager.last_error_reason == "tls_alert_internal_error"
+        assert "TopSecretPass99" not in caplog.text
+        assert "tls_alert_internal_error" in caplog.text
+
+        # 2) DNS/SRV resolution error classification
+        caplog.clear()
+        dns_exc = PyMongoConfigurationError("The DNS query name does not exist: _mongodb._tcp.example")
+        tls_client.admin = ErrorAdmin(dns_exc)  # type: ignore[assignment]
+        with caplog.at_level(logging.WARNING, logger="app.database.mongo"):
+            state_dns, _ = await manager.ping()
+        assert state_dns == "unavailable"
+        assert manager.last_error_reason == "dns_resolution_failed"
+        assert "dns_resolution_failed" in caplog.text
+        await manager.shutdown()
+
+        # 3) Fast transient NetworkTimeout / AutoReconnect recovers on single bounded retry
+        class FlakyAdmin:
+            def __init__(self, exc: BaseException) -> None:
+                self.exc = exc
+                self.calls = 0
+
+            async def command(self, _cmd: str):
+                self.calls += 1
+                if self.calls == 1:
+                    raise self.exc
+                return {"ok": 1.0}
+
+        flaky_client = FakeAsyncMongoClient()
+        flaky_client.admin = FlakyAdmin(NetworkTimeout("transient socket hiccup"))  # type: ignore[assignment]
+        monkeypatch.setattr("app.database.mongo.create_async_mongo_client", lambda _cfg=None: flaky_client)
+        flaky_mgr = MongoLifecycleManager(cfg=cfg)
+        snap = await flaky_mgr.startup()
+        assert snap.connection_status == "connected"
+        assert snap.indexes_ready is True
+        assert flaky_client.admin.calls == 2
+        await flaky_mgr.shutdown()
+
+        reconnect_client = FakeAsyncMongoClient()
+        reconnect_client.admin = FlakyAdmin(AutoReconnect("transient primary stepdown"))  # type: ignore[assignment]
+        monkeypatch.setattr("app.database.mongo.create_async_mongo_client", lambda _cfg=None: reconnect_client)
+        reconnect_mgr = MongoLifecycleManager(cfg=cfg)
+        reconnect_snap = await reconnect_mgr.startup()
+        assert reconnect_snap.connection_status == "connected"
+        assert reconnect_client.admin.calls == 2
+        await reconnect_mgr.shutdown()
+
+        # 4) Persistent ConnectionFailure logs clean diagnostic and stays unavailable
+        caplog.clear()
+        down_client = FakeAsyncMongoClient()
+        down_client.admin = ErrorAdmin(ConnectionFailure("connection refused"))  # type: ignore[assignment]
+        monkeypatch.setattr("app.database.mongo.create_async_mongo_client", lambda _cfg=None: down_client)
+        down_mgr = MongoLifecycleManager(cfg=cfg)
+        with caplog.at_level(logging.WARNING, logger="app.database.mongo"):
+            down_snap = await down_mgr.startup()
+        assert down_snap.connection_status == "unavailable"
+        assert down_mgr.last_error_reason == "connection_failure"
+        await down_mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_multiple_startup_shutdown_cycles_reuse_and_cleanup_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multiple FastAPI startup/shutdown cycles allocate one client per cycle and close cleanly."""
+    clients: list[FakeAsyncMongoClient] = []
+
+    def _factory(_cfg=None) -> FakeAsyncMongoClient:
+        c = FakeAsyncMongoClient()
+        clients.append(c)
+        return c
+
+    monkeypatch.setattr("app.database.mongo.create_async_mongo_client", _factory)
+    monkeypatch.setattr(settings, "MONGODB_URI", "mongodb://127.0.0.1:27017")
+    monkeypatch.setattr(settings, "MONGODB_DB_NAME", "documind_ai")
+
+    app = create_application()
+    for cycle in range(3):
+        with TestClient(app) as client:
+            ready = client.get("/ready")
+            assert ready.status_code == 200
+            assert ready.json()["status"] == "ready"
+            assert ready.json()["mongodb"]["indexes_ready"] is True
+            assert len(clients) == cycle + 1
+            assert clients[cycle].closed is False
+        assert clients[cycle].closed is True
 
 
 # ---------------------------------------------------------------------------

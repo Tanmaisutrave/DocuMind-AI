@@ -5,11 +5,25 @@ from dataclasses import dataclass
 import logging
 import time
 from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, Request
 from pymongo import AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import PyMongoError
+from pymongo.errors import (
+    AutoReconnect,
+    ConfigurationError as PyMongoConfigurationError,
+    ConnectionFailure,
+    NetworkTimeout,
+    OperationFailure,
+    PyMongoError,
+    ServerSelectionTimeoutError,
+)
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover - optional fallback if certifi absent
+    certifi = None  # type: ignore[assignment]
 
 from app.core.config import Settings, settings
 from app.core.exceptions import ConfigurationError
@@ -19,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 MongoConnectionState = Literal["not_configured", "configured", "connected", "unavailable"]
 MongoIndexState = Literal["not_initialized", "ready", "failed"]
+_TRANSIENT_FAST_RETRY_ERRORS = (AutoReconnect, NetworkTimeout, OSError)
 
 
 @dataclass(frozen=True)
@@ -33,6 +48,79 @@ class MongoStatusSnapshot:
     ping_latency_ms: float | None = None
 
 
+def _should_use_certifi_ca(mongodb_uri: str) -> bool:
+    """Use certifi CA bundle for TLS/SRV URIs unless caller already configured tlsCAFile."""
+    if certifi is None:
+        return False
+    lowered = mongodb_uri.strip().lower()
+    parsed = urlsplit(mongodb_uri.strip())
+    query = {k.lower(): [v.lower() for v in vals] for k, vals in parse_qs(parsed.query).items()}
+    if "tlscafile" in query or "ssl_ca_certs" in query:
+        return False
+    if lowered.startswith("mongodb+srv://"):
+        return True
+    return query.get("tls") == ["true"] or query.get("ssl") == ["true"]
+
+
+def _classify_mongo_ping_error(exc: BaseException) -> tuple[str, str]:
+    """Return a non-secret failure code and safe guidance for a MongoDB ping failure."""
+    lowered = str(exc).lower()
+    if "tlsv1 alert internal error" in lowered or "tlsv1_alert_internal_error" in lowered:
+        return (
+            "tls_alert_internal_error",
+            "TLS handshake rejected by MongoDB host (check Atlas IP Access List or paused cluster state).",
+        )
+    if "ssl handshake failed" in lowered or "tlsv1" in lowered or "certificate" in lowered:
+        return (
+            "tls_handshake_failed",
+            "MongoDB TLS/SSL handshake failed.",
+        )
+    if "nxdomain" in lowered or "nameserver" in lowered or "could not resolve" in lowered or "dns" in lowered:
+        return (
+            "dns_resolution_failed",
+            "MongoDB DNS/SRV hostname resolution failed.",
+        )
+    if isinstance(exc, ServerSelectionTimeoutError):
+        return (
+            "server_selection_timeout",
+            "MongoDB server selection timed out before locating an available node.",
+        )
+    if isinstance(exc, NetworkTimeout):
+        return (
+            "network_timeout",
+            "MongoDB network operation timed out.",
+        )
+    if isinstance(exc, ConnectionFailure):
+        return (
+            "connection_failure",
+            "Unable to establish a MongoDB connection.",
+        )
+    if isinstance(exc, OperationFailure):
+        return (
+            "operation_failure",
+            "MongoDB rejected the authentication or ping command.",
+        )
+    if isinstance(exc, (PyMongoConfigurationError, ConfigurationError)):
+        return (
+            "configuration_error",
+            "MongoDB client or DNS configuration failed.",
+        )
+    if isinstance(exc, TimeoutError):
+        return (
+            "ping_timeout",
+            "MongoDB ping exceeded its outer timeout budget.",
+        )
+    if isinstance(exc, OSError):
+        return (
+            "network_io_error",
+            "Network I/O error while reaching MongoDB.",
+        )
+    return (
+        "unexpected_mongo_error",
+        "MongoDB ping failed due to an unexpected driver error.",
+    )
+
+
 def create_async_mongo_client(cfg: Settings | None = None) -> AsyncMongoClient:
     """Create an AsyncMongoClient bound to the caller's running event loop."""
     active_cfg = cfg or settings
@@ -40,12 +128,14 @@ def create_async_mongo_client(cfg: Settings | None = None) -> AsyncMongoClient:
         raise ConfigurationError(
             "MONGODB_URI is not configured. Set it in backend/.env before accessing MongoDB."
         )
-    return AsyncMongoClient(
-        active_cfg.MONGODB_URI,
-        tz_aware=True,
-        connectTimeoutMS=active_cfg.MONGODB_CONNECT_TIMEOUT_MS,
-        serverSelectionTimeoutMS=active_cfg.MONGODB_SERVER_SELECTION_TIMEOUT_MS,
-    )
+    client_kwargs: dict[str, object] = {
+        "tz_aware": True,
+        "connectTimeoutMS": active_cfg.MONGODB_CONNECT_TIMEOUT_MS,
+        "serverSelectionTimeoutMS": active_cfg.MONGODB_SERVER_SELECTION_TIMEOUT_MS,
+    }
+    if _should_use_certifi_ca(active_cfg.MONGODB_URI):
+        client_kwargs["tlsCAFile"] = certifi.where()
+    return AsyncMongoClient(active_cfg.MONGODB_URI, **client_kwargs)
 
 
 class MongoLifecycleManager:
@@ -62,6 +152,7 @@ class MongoLifecycleManager:
             "configured" if self._cfg.is_mongodb_configured else "not_configured"
         )
         self.last_ping_latency_ms: float | None = None
+        self.last_error_reason: str | None = None
 
     @property
     def is_configured(self) -> bool:
@@ -106,12 +197,15 @@ class MongoLifecycleManager:
         if not self.is_configured:
             self.connection_status = "not_configured"
             self.last_ping_latency_ms = None
+            self.last_error_reason = None
             return self.connection_status, None
 
-        timeout_sec = max(
-            0.2,
-            (self._cfg.MONGODB_SERVER_SELECTION_TIMEOUT_MS + 500) / 1000.0,
-        )
+        # Give PyMongo's own serverSelectionTimeoutMS room to surface specific
+        # ServerSelectionTimeoutError / TLS / DNS diagnostics before asyncio.wait_for cuts off.
+        select_sec = self._cfg.MONGODB_SERVER_SELECTION_TIMEOUT_MS / 1000.0
+        outer_buffer_sec = max(0.5, min(3.0, select_sec))
+        timeout_sec = max(0.2, select_sec + outer_buffer_sec)
+
         started = time.perf_counter()
         try:
             client = self._ensure_client()
@@ -119,11 +213,39 @@ class MongoLifecycleManager:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             self.connection_status = "connected"
             self.last_ping_latency_ms = latency_ms
+            self.last_error_reason = None
             return self.connection_status, latency_ms
         except (PyMongoError, TimeoutError, OSError) as exc:
-            logger.warning("MongoDB ping failed (%s).", type(exc).__name__)
+            reason_code, guidance = _classify_mongo_ping_error(exc)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            if (
+                isinstance(exc, _TRANSIENT_FAST_RETRY_ERRORS)
+                and not isinstance(exc, TimeoutError)
+                and elapsed_ms < 1000.0
+            ):
+                await asyncio.sleep(0.25)
+                retry_started = time.perf_counter()
+                try:
+                    client = self._ensure_client()
+                    await asyncio.wait_for(client.admin.command("ping"), timeout=timeout_sec)
+                    latency_ms = round((time.perf_counter() - retry_started) * 1000.0, 2)
+                    self.connection_status = "connected"
+                    self.last_ping_latency_ms = latency_ms
+                    self.last_error_reason = None
+                    return self.connection_status, latency_ms
+                except (PyMongoError, TimeoutError, OSError) as retry_exc:
+                    exc = retry_exc
+                    reason_code, guidance = _classify_mongo_ping_error(exc)
+
+            logger.warning(
+                "MongoDB ping failed (%s, reason=%s): %s",
+                type(exc).__name__,
+                reason_code,
+                guidance,
+            )
             self.connection_status = "unavailable"
             self.last_ping_latency_ms = None
+            self.last_error_reason = reason_code
             return self.connection_status, None
 
     async def ensure_indexes_if_needed(self) -> bool:
@@ -158,11 +280,18 @@ class MongoLifecycleManager:
             self.indexes_ready = False
             self.index_status = "not_initialized"
             self.last_ping_latency_ms = None
+            self.last_error_reason = None
             return self.snapshot(probe_performed=False)
 
-        conn_state, _latency = await self.ping()
+        conn_state, latency_ms = await self.ping()
         if conn_state == "connected":
-            await self.ensure_indexes_if_needed()
+            indexes_ok = await self.ensure_indexes_if_needed()
+            logger.info(
+                "MongoDB startup ping succeeded (database=%s, latency_ms=%.2f, indexes_ready=%s).",
+                self._cfg.MONGODB_DB_NAME,
+                latency_ms or 0.0,
+                indexes_ok,
+            )
         return self.snapshot(probe_performed=True)
 
     async def probe_status(
@@ -220,6 +349,7 @@ class MongoLifecycleManager:
             "configured" if self.is_configured else "not_configured"
         )
         self.last_ping_latency_ms = None
+        self.last_error_reason = None
 
 
 async def startup_mongo(app: FastAPI, cfg: Settings | None = None) -> MongoLifecycleManager:
