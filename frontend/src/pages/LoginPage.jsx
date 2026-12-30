@@ -5,6 +5,8 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Eye,
+  EyeOff,
   FileCheck2,
   Leaf,
   Loader2,
@@ -20,6 +22,10 @@ import {
   LoginHeroIllustration,
 } from "../components/BotanicalIllustration";
 import { useAuth } from "../context/AuthContext";
+import {
+  resolveLoginRedirectTarget,
+  submitLoginFlow,
+} from "../utils/loginFormState";
 
 const AUTH_HIGHLIGHTS = [
   {
@@ -51,14 +57,14 @@ export default function LoginPage() {
 
   const [email, setEmail] = useState(location.state?.email || "");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [errorField, setErrorField] = useState(null);
 
   const registeredBanner = Boolean(location.state?.registered);
   const expiredBanner = Boolean(location.state?.expired || sessionExpired);
-  const redirectTarget = location.state?.from?.pathname
-    ? `${location.state.from.pathname}${location.state.from.search || ""}`
-    : "/dashboard";
+  const redirectTarget = resolveLoginRedirectTarget(location.state);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -66,27 +72,35 @@ export default function LoginPage() {
     }
   }, [isAuthenticated, navigate]);
 
+  const handleEmailChange = (event) => {
+    setEmail(event.target.value);
+    if (error && (errorField === "email" || errorField === "both")) {
+      setError("");
+      setErrorField(null);
+    }
+  };
+
+  const handlePasswordChange = (event) => {
+    setPassword(event.target.value);
+    if (error && (errorField === "password" || errorField === "both")) {
+      setError("");
+      setErrorField(null);
+    }
+  };
+
   const handleSubmit = async (event) => {
     event.preventDefault();
-    setError("");
-    clearSessionExpired();
-
-    if (!email.trim() || !password) {
-      setError("Please enter both your email address and password.");
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await login({ email: email.trim(), password });
-      navigate(redirectTarget, { replace: true });
-    } catch (err) {
-      setError(
-        err?.message || "Invalid email address or password. Please try again."
-      );
-    } finally {
-      setSubmitting(false);
-    }
+    await submitLoginFlow({
+      email,
+      password,
+      locationState: location.state,
+      loginFn: login,
+      clearSessionExpiredFn: clearSessionExpired,
+      setSubmittingFn: setSubmitting,
+      setErrorFn: setError,
+      setErrorFieldFn: setErrorField,
+      navigateFn: navigate,
+    });
   };
 
   return (
@@ -171,19 +185,25 @@ export default function LoginPage() {
               <BotanicalLeaves className="pointer-events-none absolute -top-3 -right-4 h-32 w-40 text-[#164E3D]/35 dark:text-[#DCE9D9]/20" />
               <BotanicalLeaves className="pointer-events-none absolute -bottom-3 -left-4 h-32 w-40 rotate-180 text-[#164E3D]/30 dark:text-[#DCE9D9]/20" />
 
-              <div className="surface-card relative z-10 w-full max-w-md rounded-3xl p-7 sm:p-8">
-                <p className="text-xs font-bold uppercase tracking-widest text-[#C99B62]">
-                  Welcome Back
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.45, delay: 0.05 }}
+                className="relative z-10 w-full max-w-md rounded-[1.75rem] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-[0_16px_42px_-12px_rgba(22,78,61,0.14),0_2px_8px_rgba(38,53,46,0.04)] sm:p-9 dark:shadow-[0_18px_46px_-12px_rgba(0,0,0,0.5)]"
+              >
+                <div className="mb-3 h-1 w-10 rounded-full bg-[#C99B62]/85" aria-hidden="true" />
+                <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#C99B62]">
+                  WELCOME BACK
                 </p>
-                <h2 className="font-editorial mt-1 text-3xl sm:text-[34px]">
+                <h2 className="font-editorial mt-1.5 text-3xl leading-tight sm:text-[34px]">
                   Sign in to DocuSense AI
                 </h2>
-                <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-                  Access your private PDF library, saved conversations, and AI insights.
+                <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                  Continue exploring your knowledge with DocuSense AI.
                 </p>
 
                 {registeredBanner && (
-                  <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#164E3D]/30 bg-[var(--bg-sage)]/60 px-3.5 py-2.5 text-xs font-medium text-[#164E3D] dark:text-[#DCE9D9]">
+                  <div className="mt-5 flex items-center gap-2.5 rounded-xl border border-[#164E3D]/25 bg-[var(--bg-sage)]/60 px-3.5 py-2.5 text-xs font-medium text-[#164E3D] dark:text-[#DCE9D9]">
                     <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                     <span>Account created successfully. Please sign in to continue.</span>
                   </div>
@@ -192,24 +212,24 @@ export default function LoginPage() {
                 {expiredBanner && !error && (
                   <div
                     role="alert"
-                    className="mt-4 flex items-center gap-2 rounded-xl border border-[#C99B62]/40 bg-[#C99B62]/15 px-3.5 py-2.5 text-xs font-medium text-[var(--text-primary)]"
+                    className="mt-5 flex items-center gap-2.5 rounded-xl border border-[#C99B62]/40 bg-[#C99B62]/15 px-3.5 py-2.5 text-xs font-medium text-[var(--text-primary)]"
                   >
                     <AlertCircle className="h-4 w-4 shrink-0 text-[#C99B62]" aria-hidden="true" />
                     <span>Your session has expired. Please sign in again.</span>
                   </div>
                 )}
 
-                <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
+                <form onSubmit={handleSubmit} className="mt-6 space-y-5" noValidate>
                   <div>
                     <label
                       htmlFor="login-email"
-                      className="mb-1.5 block text-xs font-semibold text-[var(--text-primary)]"
+                      className="mb-1.5 block text-xs font-semibold tracking-wide text-[var(--text-primary)]"
                     >
                       Email Address
                     </label>
-                    <div className="relative">
+                    <div className="group relative">
                       <Mail
-                        className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--text-secondary)]"
+                        className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--text-secondary)] transition-colors group-focus-within:text-[#164E3D] dark:group-focus-within:text-[#C99B62]"
                         aria-hidden="true"
                       />
                       <input
@@ -217,9 +237,15 @@ export default function LoginPage() {
                         type="email"
                         autoComplete="email"
                         value={email}
-                        onChange={(e) => setEmail(e.target.value)}
+                        onChange={handleEmailChange}
+                        aria-invalid={errorField === "email" || errorField === "both"}
+                        aria-describedby={error ? "login-form-error" : undefined}
                         placeholder="you@domain.com"
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 py-2.5 pr-4 pl-10 text-sm focus:border-[#164E3D] focus:outline-none"
+                        className={`w-full rounded-xl border bg-[var(--bg-canvas)]/55 py-2.5 pr-4 pl-10 text-sm text-[var(--text-primary)] transition-all duration-150 placeholder:text-[var(--text-secondary)]/65 focus:bg-[var(--bg-surface)] focus:outline-none focus:ring-3 ${
+                          errorField === "email" || errorField === "both"
+                            ? "border-red-400 focus:border-red-500 focus:ring-red-500/15"
+                            : "border-[var(--border-subtle)] hover:border-[#164E3D]/35 focus:border-[#164E3D] focus:ring-[#164E3D]/12 dark:hover:border-[#C99B62]/45 dark:focus:border-[#C99B62] dark:focus:ring-[#C99B62]/15"
+                        }`}
                       />
                     </div>
                   </div>
@@ -227,33 +253,53 @@ export default function LoginPage() {
                   <div>
                     <label
                       htmlFor="login-password"
-                      className="mb-1.5 block text-xs font-semibold text-[var(--text-primary)]"
+                      className="mb-1.5 block text-xs font-semibold tracking-wide text-[var(--text-primary)]"
                     >
                       Password
                     </label>
-                    <div className="relative">
+                    <div className="group relative">
                       <Lock
-                        className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--text-secondary)]"
+                        className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[var(--text-secondary)] transition-colors group-focus-within:text-[#164E3D] dark:group-focus-within:text-[#C99B62]"
                         aria-hidden="true"
                       />
                       <input
                         id="login-password"
-                        type="password"
+                        type={showPassword ? "text" : "password"}
                         autoComplete="current-password"
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={handlePasswordChange}
+                        aria-invalid={errorField === "password" || errorField === "both"}
+                        aria-describedby={error ? "login-form-error" : undefined}
                         placeholder="••••••••"
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 py-2.5 pr-4 pl-10 text-sm focus:border-[#164E3D] focus:outline-none"
+                        className={`w-full rounded-xl border bg-[var(--bg-canvas)]/55 py-2.5 pr-11 pl-10 text-sm text-[var(--text-primary)] transition-all duration-150 placeholder:text-[var(--text-secondary)]/65 focus:bg-[var(--bg-surface)] focus:outline-none focus:ring-3 ${
+                          errorField === "password" || errorField === "both"
+                            ? "border-red-400 focus:border-red-500 focus:ring-red-500/15"
+                            : "border-[var(--border-subtle)] hover:border-[#164E3D]/35 focus:border-[#164E3D] focus:ring-[#164E3D]/12 dark:hover:border-[#C99B62]/45 dark:focus:border-[#C99B62] dark:focus:ring-[#C99B62]/15"
+                        }`}
                       />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? "Hide password" : "Show password"}
+                        aria-pressed={showPassword}
+                        className="absolute top-1/2 right-2.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-muted)] hover:text-[#164E3D] focus-visible:outline-2 focus-visible:outline-[#C99B62] dark:hover:text-[#F4F1E6]"
+                      >
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Eye className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </button>
                     </div>
                   </div>
 
                   {error && (
                     <div
+                      id="login-form-error"
                       role="alert"
-                      className="flex items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300"
+                      className="flex items-start gap-2.5 rounded-xl border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs font-medium leading-relaxed text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300"
                     >
-                      <AlertCircle className="h-4 w-4 shrink-0" />
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                       <span>{error}</span>
                     </div>
                   )}
@@ -261,31 +307,38 @@ export default function LoginPage() {
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="flex w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white transition-colors hover:bg-[#113D30] disabled:cursor-not-allowed disabled:opacity-60"
+                    aria-busy={submitting}
+                    className="group flex w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white shadow-sm transition-all duration-150 hover:bg-[#113D30] hover:shadow-md disabled:cursor-not-allowed disabled:opacity-65"
                   >
                     {submitting ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        Signing In...
+                        <span>Signing In...</span>
                       </>
                     ) : (
                       <>
-                        Sign In
-                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                        <span>Sign In</span>
+                        <ArrowRight
+                          className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
                       </>
                     )}
                   </button>
                 </form>
 
-                <div className="mt-5 border-t border-[var(--border-subtle)] pt-5 text-center text-xs text-[var(--text-secondary)]">
+                <div className="mt-6 border-t border-[var(--border-subtle)] pt-5 text-center text-xs text-[var(--text-secondary)]">
                   <p>
                     Don&apos;t have an account?{" "}
-                    <Link to="/register" className="font-semibold text-[#C99B62] hover:underline">
+                    <Link
+                      to="/register"
+                      className="font-semibold text-[#164E3D] underline-offset-4 transition-colors hover:text-[#C99B62] hover:underline dark:text-[#C99B62] dark:hover:text-[#DCE9D9]"
+                    >
                       Create one
                     </Link>
                   </p>
                 </div>
-              </div>
+              </motion.div>
             </section>
           </div>
         </div>

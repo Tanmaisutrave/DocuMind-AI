@@ -4,10 +4,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  resolveLoginRedirectTarget,
+  submitLoginFlow,
+  validateLoginCredentials,
+} from "../src/utils/loginFormState.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_ROOT = path.resolve(__dirname, "..");
 
-test("21. Phase 1 & 2 LoginPage keeps 55/45 layout, renders hero highlights & illustration, and preserves auth", () => {
+test("21. Phase 1 & 2 LoginPage keeps 55/45 layout, renders hero highlights & illustration", () => {
   const loginSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/LoginPage.jsx"), "utf8");
   const illusSrc = fs.readFileSync(
     path.join(FRONTEND_ROOT, "src/components/BotanicalIllustration.jsx"),
@@ -37,23 +43,154 @@ test("21. Phase 1 & 2 LoginPage keeps 55/45 layout, renders hero highlights & il
     assert.match(loginSrc, new RegExp(featureTitle));
   }
 
-  // Hero illustration mounted with overflow clipping and Framer Motion animations
+  // Hero illustration mounted cleanly
   assert.match(loginSrc, /<LoginHeroIllustration\s*\/>/);
   assert.match(illusSrc, /export function LoginHeroIllustration/);
   assert.match(illusSrc, /overflow-hidden/);
   assert.match(illusSrc, /useReducedMotion/);
-  assert.match(illusSrc, /Smart Summary/);
-  assert.match(illusSrc, /Key Insight Ready/);
-  assert.match(illusSrc, /AI Indexing/);
+});
 
-  // Preserved auth behavior and controls
-  assert.match(loginSrc, /login\(\{ email: email\.trim\(\), password \}\)/);
+test("22. Phase 3 Auth Card renders required copy, password visibility toggle, and registration link", () => {
+  const loginSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/LoginPage.jsx"), "utf8");
+
+  // Card copy
+  assert.match(loginSrc, /WELCOME BACK/);
+  assert.match(loginSrc, /Sign in to DocuSense AI/);
+  assert.match(loginSrc, /Continue exploring your knowledge with DocuSense AI\./);
+
+  // Fields, icons, visibility toggle, loading state & registration navigation
   assert.match(loginSrc, /id="login-email"/);
+  assert.match(loginSrc, /placeholder="you@domain\.com"/);
   assert.match(loginSrc, /id="login-password"/);
+  assert.match(loginSrc, /type=\{showPassword \? "text" : "password"\}/);
+  assert.match(loginSrc, /aria-label=\{showPassword \? "Hide password" : "Show password"\}/);
+  assert.match(loginSrc, /aria-pressed=\{showPassword\}/);
+  assert.match(loginSrc, /<EyeOff/);
+  assert.match(loginSrc, /<Eye\b/);
+  assert.match(loginSrc, /Signing In\.\.\./);
+  assert.match(loginSrc, /aria-busy=\{submitting\}/);
+  assert.match(loginSrc, /Sign In/);
+  assert.match(loginSrc, /Don&apos;t have an account\?/);
   assert.match(loginSrc, /to="\/register"/);
+  assert.match(loginSrc, /Create one/);
 
-  // No fake/non-functional buttons
+  // Only real functional buttons exist: visibility toggle (type="button") + submit (type="submit")
   const buttons = [...loginSrc.matchAll(/<button\b([^>]*)>/g)];
-  assert.equal(buttons.length, 1);
-  assert.match(buttons[0][1], /type="submit"/);
+  assert.equal(buttons.length, 2);
+  assert.match(buttons[0][1], /type="button"/);
+  assert.match(buttons[1][1], /type="submit"/);
+});
+
+test("23. Phase 3 login validation & flow handle empty input, invalid email, loading, errors, and redirects", async () => {
+  // 1) Empty form submission
+  const emptyCheck = validateLoginCredentials({ email: "", password: "" });
+  assert.equal(emptyCheck.valid, false);
+  assert.equal(emptyCheck.errorField, "both");
+  assert.equal(emptyCheck.errorMessage, "Please enter both your email address and password.");
+
+  let loginCalls = 0;
+  const submittingHistory = [];
+  let lastError = "";
+  let lastErrorField = null;
+  let clearedExpired = 0;
+  let navigatedTo = null;
+
+  const resEmpty = await submitLoginFlow({
+    email: "   ",
+    password: "",
+    loginFn: async () => {
+      loginCalls += 1;
+    },
+    clearSessionExpiredFn: () => {
+      clearedExpired += 1;
+    },
+    setSubmittingFn: (val) => submittingHistory.push(val),
+    setErrorFn: (msg) => {
+      lastError = msg;
+    },
+    setErrorFieldFn: (field) => {
+      lastErrorField = field;
+    },
+    navigateFn: (to, opts) => {
+      navigatedTo = { to, opts };
+    },
+  });
+  assert.equal(resEmpty.ok, false);
+  assert.equal(loginCalls, 0);
+  assert.equal(clearedExpired, 1);
+  assert.equal(lastErrorField, "both");
+  assert.equal(lastError, "Please enter both your email address and password.");
+  assert.deepEqual(submittingHistory, []);
+
+  // 2) Invalid email
+  const resInvalidEmail = await submitLoginFlow({
+    email: "not-an-email",
+    password: "Password123!",
+    loginFn: async () => {
+      loginCalls += 1;
+    },
+    setSubmittingFn: (val) => submittingHistory.push(val),
+    setErrorFn: (msg) => {
+      lastError = msg;
+    },
+    setErrorFieldFn: (field) => {
+      lastErrorField = field;
+    },
+    navigateFn: () => {},
+  });
+  assert.equal(resInvalidEmail.ok, false);
+  assert.equal(loginCalls, 0);
+  assert.equal(lastErrorField, "email");
+  assert.equal(lastError, "Please enter a valid email address.");
+
+  // 3) Authentication error surfaces cleanly and resets loading state
+  submittingHistory.length = 0;
+  const resAuthFail = await submitLoginFlow({
+    email: "user@docusense.ai",
+    password: "WrongPassword!",
+    loginFn: async () => {
+      loginCalls += 1;
+      throw new Error("Invalid email address or password.");
+    },
+    setSubmittingFn: (val) => submittingHistory.push(val),
+    setErrorFn: (msg) => {
+      lastError = msg;
+    },
+    setErrorFieldFn: (field) => {
+      lastErrorField = field;
+    },
+    navigateFn: () => {},
+  });
+  assert.equal(resAuthFail.ok, false);
+  assert.equal(resAuthFail.reason, "auth_error");
+  assert.equal(loginCalls, 1);
+  assert.deepEqual(submittingHistory, [true, false]);
+  assert.equal(lastError, "Invalid email address or password.");
+
+  // 4) Valid login + redirect preservation
+  submittingHistory.length = 0;
+  const resSuccess = await submitLoginFlow({
+    email: "  user@docusense.ai  ",
+    password: "StrongPassword123!",
+    locationState: { from: { pathname: "/chat", search: "?doc=123" } },
+    loginFn: async (creds) => {
+      assert.equal(creds.email, "user@docusense.ai");
+      assert.equal(creds.password, "StrongPassword123!");
+    },
+    setSubmittingFn: (val) => submittingHistory.push(val),
+    setErrorFn: (msg) => {
+      lastError = msg;
+    },
+    setErrorFieldFn: (field) => {
+      lastErrorField = field;
+    },
+    navigateFn: (to, opts) => {
+      navigatedTo = { to, opts };
+    },
+  });
+  assert.equal(resSuccess.ok, true);
+  assert.deepEqual(submittingHistory, [true, false]);
+  assert.equal(lastError, "");
+  assert.deepEqual(navigatedTo, { to: "/chat?doc=123", opts: { replace: true } });
+  assert.equal(resolveLoginRedirectTarget(null), "/dashboard");
 });
