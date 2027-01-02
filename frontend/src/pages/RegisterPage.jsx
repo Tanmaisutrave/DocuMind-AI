@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { motion, useReducedMotion } from "framer-motion";
 import {
   AlertCircle,
@@ -90,8 +90,10 @@ function getInputClassName(hasError, extraRightPadding = "pr-4") {
 
 export default function RegisterPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { register, isAuthenticated } = useAuth();
   const prefersReducedMotion = useReducedMotion();
+  const submitInFlightRef = useRef(false);
 
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -141,6 +143,8 @@ export default function RegisterPage() {
       password,
       confirmPassword,
       acceptedTerms,
+      locationState: location.state,
+      inFlightRef: submitInFlightRef,
       registerFn: register,
       setSubmittingFn: setSubmitting,
       setErrorFn: setError,
@@ -504,7 +508,7 @@ export default function RegisterPage() {
                             clearFieldError("terms");
                           }}
                           aria-invalid={errorField === "terms"}
-                          className="peer h-4 w-4 cursor-pointer appearance-none rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors checked:border-[#164E3D] checked:bg-[#164E3D] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C99B62]"
+                          className="peer h-4 w-4 cursor-pointer appearance-none rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-colors checked:border-[#164E3D] checked:bg-[#164E3D] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C99B62] dark:checked:border-[#2B8A6D] dark:checked:bg-[#2B8A6D]"
                         />
                         <Check
                           className="pointer-events-none absolute h-3 w-3 text-white opacity-0 transition-opacity peer-checked:opacity-100"
@@ -548,7 +552,7 @@ export default function RegisterPage() {
                     type="submit"
                     disabled={submitting}
                     aria-busy={submitting}
-                    className="group flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white shadow-sm transition-all duration-150 hover:bg-[#113D30] hover:shadow-md active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-65"
+                    className="group flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-[#164E3D] py-3 text-sm font-semibold text-white shadow-sm transition-all duration-150 hover:bg-[#113D30] hover:shadow-md active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-65 dark:hover:bg-[#1D634E]"
                   >
                     {submitting ? (
                       <>
@@ -572,6 +576,7 @@ export default function RegisterPage() {
                     Already have an account?{" "}
                     <Link
                       to="/login"
+                      state={location.state?.from ? { from: location.state.from } : undefined}
                       className="font-semibold text-[#164E3D] underline-offset-4 transition-colors hover:text-[#8A602B] hover:underline dark:text-[#D5A86E] dark:hover:text-[#DCE9D9]"
                     >
                       Sign in

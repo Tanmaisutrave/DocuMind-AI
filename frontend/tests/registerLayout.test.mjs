@@ -206,3 +206,112 @@ test("26. Part 2 registration validation & submit flow test all input interactio
   });
   assert.deepEqual(loadingStates, [true, false]);
 });
+
+test("27. Part 3 registration prevents duplicate submissions, preserves redirects, and keeps theme/auth contracts", async () => {
+  // Concurrent duplicate submission prevention via inFlightRef
+  const inFlightRef = { current: false };
+  let apiCalls = 0;
+  let releaseApi;
+  const pendingPromise = new Promise((resolve) => {
+    releaseApi = resolve;
+  });
+
+  const loadingStates = [];
+  let navigated = null;
+  let capturedError = "";
+
+  const firstAttempt = submitRegisterFlow({
+    fullName: "Alex Morgan",
+    email: "alex@docusense.ai",
+    password: "Password123!",
+    confirmPassword: "Password123!",
+    acceptedTerms: true,
+    locationState: { from: { pathname: "/chat", search: "?tab=docs" } },
+    inFlightRef,
+    registerFn: async () => {
+      apiCalls += 1;
+      await pendingPromise;
+    },
+    setSubmittingFn: (v) => loadingStates.push(v),
+    setErrorFn: (msg) => {
+      capturedError = msg;
+    },
+    navigateFn: (to, opts) => {
+      navigated = { to, opts };
+    },
+  });
+
+  // Second rapid submit while first is in flight must be ignored
+  const duplicateAttempt = await submitRegisterFlow({
+    fullName: "Alex Morgan",
+    email: "alex@docusense.ai",
+    password: "Password123!",
+    confirmPassword: "Password123!",
+    acceptedTerms: true,
+    inFlightRef,
+    registerFn: async () => {
+      apiCalls += 1;
+    },
+    setSubmittingFn: (v) => loadingStates.push(v),
+    setErrorFn: () => {},
+    navigateFn: () => {},
+  });
+
+  assert.equal(duplicateAttempt.ok, false);
+  assert.equal(duplicateAttempt.reason, "in_flight");
+  assert.equal(apiCalls, 1);
+
+  releaseApi();
+  const finished = await firstAttempt;
+  assert.equal(finished.ok, true);
+  assert.equal(inFlightRef.current, false);
+  assert.deepEqual(loadingStates, [true, false]);
+  assert.deepEqual(navigated, {
+    to: "/login",
+    opts: {
+      replace: true,
+      state: {
+        registered: true,
+        email: "alex@docusense.ai",
+        from: { pathname: "/chat", search: "?tab=docs" },
+      },
+    },
+  });
+
+  // Server validation detail extraction
+  const detailErr = await submitRegisterFlow({
+    fullName: "Alex Morgan",
+    email: "alex@docusense.ai",
+    password: "Password123!",
+    confirmPassword: "Password123!",
+    acceptedTerms: true,
+    inFlightRef,
+    registerFn: async () => {
+      throw {
+        message: "Request validation failed.",
+        raw: { response: { data: { error: { details: [{ msg: "Email domain rejected." }] } } } },
+      };
+    },
+    setSubmittingFn: () => {},
+    setErrorFn: (msg) => {
+      capturedError = msg;
+    },
+    navigateFn: () => {},
+  });
+  assert.equal(detailErr.ok, false);
+  assert.equal(capturedError, "Email domain rejected.");
+
+  // AuthContext / Axios cookie & CSRF / Theme integration checks
+  const regSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/pages/RegisterPage.jsx"), "utf8");
+  const authCtxSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/context/AuthContext.jsx"), "utf8");
+  const clientSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/api/client.js"), "utf8");
+
+  assert.match(regSrc, /submitInFlightRef = useRef\(false\)/);
+  assert.match(regSrc, /state=\{location\.state\?\.from \? \{ from: location\.state\.from \} : undefined\}/);
+  assert.match(regSrc, /bg-\[var\(--bg-canvas\)\]/);
+  assert.match(regSrc, /bg-\[var\(--bg-surface\)\]/);
+  assert.match(regSrc, /dark:checked:bg-\[#2B8A6D\]/);
+  assert.match(authCtxSrc, /full_name: fullName/);
+  assert.match(clientSrc, /withCredentials:\s*true/);
+  assert.match(clientSrc, /X-CSRF-Token/);
+});

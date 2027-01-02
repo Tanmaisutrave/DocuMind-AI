@@ -349,6 +349,7 @@ export default function LoginPage() {
                     Don&apos;t have an account?{" "}
                     <Link
                       to="/register"
+                      state={location.state?.from ? { from: location.state.from } : undefined}
                       className="font-semibold text-[#164E3D] underline-offset-4 transition-colors hover:text-[#8A602B] hover:underline dark:text-[#D5A86E] dark:hover:text-[#DCE9D9]"
                     >
                       Create one

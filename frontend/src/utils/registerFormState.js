@@ -155,8 +155,17 @@ export function validateRegistrationFields({
   };
 }
 
+function extractReadableAuthError(err) {
+  const details = err?.raw?.response?.data?.error?.details;
+  if (Array.isArray(details) && details.length > 0 && typeof details[0]?.msg === "string") {
+    return details[0].msg;
+  }
+  return err?.message || "Unable to create account. Please verify your details.";
+}
+
 /**
- * Execute registration flow cleanly while preserving AuthContext API contracts.
+ * Execute registration flow cleanly while preserving AuthContext API contracts
+ * and guarding against duplicate concurrent submissions.
  */
 export async function submitRegisterFlow({
   fullName,
@@ -164,12 +173,18 @@ export async function submitRegisterFlow({
   password,
   confirmPassword,
   acceptedTerms,
+  locationState,
+  inFlightRef,
   registerFn,
   setSubmittingFn,
   setErrorFn,
   setErrorFieldFn,
   navigateFn,
 }) {
+  if (inFlightRef?.current) {
+    return { ok: false, reason: "in_flight" };
+  }
+
   setErrorFn("");
   setErrorFieldFn?.(null);
 
@@ -187,6 +202,9 @@ export async function submitRegisterFlow({
     return { ok: false, reason: "validation" };
   }
 
+  if (inFlightRef) {
+    inFlightRef.current = true;
+  }
   setSubmittingFn(true);
   try {
     await registerFn({
@@ -194,17 +212,23 @@ export async function submitRegisterFlow({
       email: validation.email,
       password,
     });
+    const nextState = {
+      registered: true,
+      email: validation.email,
+      ...(locationState?.from ? { from: locationState.from } : {}),
+    };
     navigateFn("/login", {
       replace: true,
-      state: { registered: true, email: validation.email },
+      state: nextState,
     });
     return { ok: true, email: validation.email };
   } catch (err) {
-    setErrorFn(
-      err?.message || "Unable to create account. Please verify your details."
-    );
+    setErrorFn(extractReadableAuthError(err));
     return { ok: false, reason: "api_error" };
   } finally {
+    if (inFlightRef) {
+      inFlightRef.current = false;
+    }
     setSubmittingFn(false);
   }
 }
