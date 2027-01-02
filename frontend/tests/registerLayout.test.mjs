@@ -314,4 +314,10 @@ test("27. Part 3 registration prevents duplicate submissions, preserves redirect
   assert.match(authCtxSrc, /full_name: fullName/);
   assert.match(clientSrc, /withCredentials:\s*true/);
   assert.match(clientSrc, /X-CSRF-Token/);
+
+  // Part 4 polish: consistent typography, border radiuses, hover lift, reduced motion, and modal transition
+  assert.match(regSrc, /font-editorial/);
+  assert.match(regSrc, /rounded-\[1\.75rem\]/);
+  assert.match(regSrc, /hover:shadow-md/);
+  assert.match(regSrc, /useReducedMotion/);
 });

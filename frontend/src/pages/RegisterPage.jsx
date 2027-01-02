@@ -186,10 +186,10 @@ export default function RegisterPage() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.45 }}
               aria-label="DocuSense AI document intelligence overview"
-              className="order-2 flex flex-col justify-center gap-5 py-1 md:order-1 md:gap-4 lg:gap-5 lg:pr-3"
+              className="order-2 flex flex-col justify-center gap-4 py-1 md:order-1 md:gap-4 lg:gap-5 lg:pr-3"
             >
               <div>
-                <div className="hidden flex-wrap items-center gap-3 md:flex">
+                <div className="hidden flex-wrap items-center gap-2.5 md:flex">
                   <BrandLogo />
                   <span className="inline-flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-semibold text-[#8A602B] dark:text-[#D5A86E]">
                     Botanical Document Intelligence
@@ -216,7 +216,7 @@ export default function RegisterPage() {
                 {ONBOARDING_HIGHLIGHTS.map(({ icon: Icon, title, detail }) => (
                   <div
                     key={title}
-                    className="surface-card flex items-start gap-3 rounded-2xl p-3.5 transition-transform duration-200 hover:-translate-y-0.5 lg:flex-col lg:gap-2"
+                    className="surface-card flex items-start gap-3 rounded-2xl p-3.5 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md lg:flex-col lg:gap-2"
                   >
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-sage)] text-[#164E3D] dark:text-[#DCE9D9]">
                       <Icon className="h-4 w-4" aria-hidden="true" />
@@ -237,7 +237,7 @@ export default function RegisterPage() {
             {/* RIGHT SECTION (~45% desktop, prominent first on mobile) */}
             <section
               aria-label="Registration form"
-              className="order-1 relative flex items-center justify-center overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-gradient-to-br from-[var(--bg-sage)]/45 via-[var(--bg-surface-muted)]/35 to-[var(--bg-sage)]/25 p-4 sm:p-6 md:order-2 md:p-6 lg:p-9 dark:from-[#15241D]/80 dark:via-[#15241D]/65 dark:to-[#1B2E25]/60"
+              className="order-1 relative flex items-center justify-center overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-gradient-to-br from-[var(--bg-sage)]/45 via-[var(--bg-surface-muted)]/35 to-[var(--bg-sage)]/25 p-4 sm:p-6 md:order-2 md:p-6 lg:p-8 dark:from-[#15241D]/80 dark:via-[#15241D]/65 dark:to-[#1B2E25]/60"
             >
               <BotanicalLeaves className="pointer-events-none absolute -top-3 -right-4 hidden h-32 w-40 text-[#164E3D]/35 sm:block dark:text-[#DCE9D9]/20" />
               <BotanicalLeaves className="pointer-events-none absolute -bottom-3 -left-4 hidden h-32 w-40 rotate-180 text-[#164E3D]/30 sm:block dark:text-[#DCE9D9]/20" />
@@ -246,7 +246,7 @@ export default function RegisterPage() {
                 initial={prefersReducedMotion ? false : { opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.45, delay: 0.05 }}
-                className="relative z-10 w-full max-w-md rounded-[1.75rem] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[0_16px_42px_-12px_rgba(22,78,61,0.14),0_2px_8px_rgba(38,53,46,0.04)] sm:p-8 lg:p-9 dark:shadow-[0_18px_46px_-12px_rgba(0,0,0,0.5)]"
+                className="relative z-10 w-full max-w-md rounded-[1.75rem] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-[0_16px_42px_-12px_rgba(22,78,61,0.14),0_2px_8px_rgba(38,53,46,0.04)] sm:p-7 lg:p-8 dark:shadow-[0_18px_46px_-12px_rgba(0,0,0,0.5)]"
               >
                 <div className="mb-3 h-1 w-10 rounded-full bg-[#C99B62]/85" aria-hidden="true" />
                 <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#8A602B] dark:text-[#D5A86E]">
@@ -255,11 +255,11 @@ export default function RegisterPage() {
                 <h2 className="font-editorial mt-1.5 text-2xl leading-tight sm:text-3xl lg:text-[34px]">
                   Create your account
                 </h2>
-                <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
                   Start exploring your documents with the power of AI.
                 </p>
 
-                <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
+                <form onSubmit={handleSubmit} className="mt-5 space-y-3.5" noValidate>
                   {/* 1. Full Name */}
                   <div>
                     <label
@@ -598,7 +598,10 @@ export default function RegisterPage() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 px-4 backdrop-blur-[2px]"
           onClick={() => setPolicyModal(null)}
         >
-          <div
+          <motion.div
+            initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.97, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            transition={{ duration: 0.2 }}
             className="surface-card w-full max-w-md rounded-3xl p-6 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
@@ -642,7 +645,7 @@ export default function RegisterPage() {
                 Close
               </button>
             </div>
-          </div>
+          </motion.div>
         </div>
       )}
 
